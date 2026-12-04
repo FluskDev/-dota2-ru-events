@@ -60,12 +60,29 @@ python tools/build_dist.py
 
 Скрипт скачает встроенный Python и колесо `blake3`, соберёт `dota2-ru-midway.zip`.
 
+## Готовые файлы для Valve
+
+В папке `for_valve/` лежат полные русские файлы локализации в формате игры
+(UTF-8 с BOM, CRLF, `key → value`) — переводы Valve плюс наши. Их можно
+использовать как есть:
+
+```
+for_valve/dark_carnival_game_mode_russian.txt   578 КБ, 3633 токена
+for_valve/richpresence_russian.txt               16 КБ
+for_valve/dota_russian.txt                     5,4 МБ
+for_valve/items_russian.txt                    5,8 МБ
+for_valve/abilities_russian.txt                2,5 МБ
+for_valve/leagues_russian.txt                   293 КБ
+for_valve/hero_lore_russian.txt                 272 КБ
+```
+
 ## Структура
 
 ```
 app/install_ru.py        установщик (поиск игры, запись в VPK, хеши, откат)
 app/translations.json    наши переводы: набор -> ключ -> русский текст
 app/english.json         английские строки, с которыми сверяется установщик
+for_valve/               готовые файлы локализации в формате игры
 install.bat              установка
 uninstall.bat            откат
 check.bat                проверка без изменений
