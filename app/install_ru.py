@@ -1,0 +1,613 @@
+# -*- coding: utf-8 -*-
+"""Русская локализация ивента Dota 2 «Балаган безумия».
+
+Устанавливает перевод прямо в архивы игры (VPK), пересчитывая все
+контрольные суммы, которые проверяет клиент.
+
+    install_ru.py                 найти игру и установить
+    install_ru.py --path ПУТЬ     указать папку игры вручную
+    install_ru.py --check         только проверить, ничего не менять
+    install_ru.py --uninstall     вернуть всё как было
+"""
+
+import hashlib
+import json
+import os
+import re
+import shutil
+import struct
+import subprocess
+import sys
+import time
+import zlib
+
+APP_DIR = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(APP_DIR)
+
+
+def _state_dir():
+    """Where the backup and the log live.
+
+    Kept outside the package folder on purpose: re-extracting or rebuilding the
+    package must never destroy the backup an uninstall needs.
+    """
+    base = os.environ.get('LOCALAPPDATA') or ROOT
+    return os.path.join(base, 'Dota2RuMidway')
+
+
+BACKUP_DIR = os.path.join(_state_dir(), 'backup')
+LOG_PATH = os.path.join(_state_dir(), 'install_log.txt')
+
+SETS = ['dark_carnival_game_mode', 'richpresence', 'dota', 'items',
+        'abilities', 'leagues', 'hero_lore']
+
+REDIRECTED = 'русский набор уже перенаправлен - сначала uninstall'
+
+FRACTION = 28          # размер записи в секции хешей чанков
+MD5, BLAKE3 = 0, 1
+TOKEN_RE = re.compile(
+    r'^(?P<indent>[ \t]*)"(?P<key>(?:[^"\\]|\\.)*)"(?P<gap>[ \t]+)'
+    r'"(?P<value>(?:[^"\\]|\\.)*)"(?P<tail>.*)$')
+
+LOG = []
+
+
+def say(text=''):
+    print(text)
+    LOG.append(text)
+
+
+def fail(text):
+    say()
+    say('ОШИБКА: ' + text)
+    write_log()
+    sys.exit(1)
+
+
+def write_log():
+    try:
+        with open(LOG_PATH, 'a', encoding='utf-8') as f:
+            f.write('\n=== %s ===\n' % time.strftime('%Y-%m-%d %H:%M:%S'))
+            f.write('\n'.join(LOG) + '\n')
+    except OSError:
+        pass
+
+
+# ---------------------------------------------------------------- игра
+
+def normalize_path(path):
+    """Привести любой из вариантов пути к .../game/dota."""
+    path = os.path.abspath(path.strip().strip('"'))
+    marker = os.path.join('game', 'dota')
+    for _ in range(6):
+        if os.path.isfile(os.path.join(path, 'pak01_dir.vpk')):
+            return path
+        if os.path.isdir(os.path.join(path, marker)) and \
+                os.path.isfile(os.path.join(path, marker, 'pak01_dir.vpk')):
+            return os.path.join(path, marker)
+        parent = os.path.dirname(path)
+        if parent == path:
+            break
+        path = parent
+    return None
+
+
+def steam_libraries():
+    """Пути библиотек Steam из реестра и libraryfolders.vdf."""
+    libs = []
+    try:
+        import winreg
+    except ImportError:
+        return libs
+    steam_paths = []
+    for root, key, name in (
+            (winreg.HKEY_CURRENT_USER, r'Software\Valve\Steam', 'SteamPath'),
+            (winreg.HKEY_LOCAL_MACHINE, r'SOFTWARE\WOW6432Node\Valve\Steam', 'InstallPath'),
+            (winreg.HKEY_LOCAL_MACHINE, r'SOFTWARE\Valve\Steam', 'InstallPath')):
+        try:
+            with winreg.OpenKey(root, key) as k:
+                value = winreg.QueryValueEx(k, name)[0]
+                if value and value not in steam_paths:
+                    steam_paths.append(value)
+        except OSError:
+            continue
+    for steam in steam_paths:
+        libs.append(steam)
+        vdf = os.path.join(steam, 'steamapps', 'libraryfolders.vdf')
+        if not os.path.isfile(vdf):
+            continue
+        try:
+            with open(vdf, encoding='utf-8', errors='replace') as f:
+                text = f.read()
+        except OSError:
+            continue
+        for m in re.finditer(r'"path"\s+"([^"]+)"', text):
+            candidate = m.group(1).replace('\\\\', '\\')
+            if candidate not in libs:
+                libs.append(candidate)
+    return libs
+
+
+def find_game():
+    candidates = []
+    for lib in steam_libraries():
+        candidates.append(os.path.join(lib, 'steamapps', 'common', 'dota 2 beta'))
+    for drive in 'CDEFGHIJKLMNOPQRSTUVWXYZ':
+        for tail in ('SteamLibrary', 'Steam', os.path.join('Program Files (x86)', 'Steam'),
+                     os.path.join('Program Files', 'Steam'), os.path.join('Games', 'SteamLibrary')):
+            candidates.append(os.path.join(drive + ':\\', tail, 'steamapps', 'common', 'dota 2 beta'))
+            candidates.append(os.path.join(drive + ':\\', tail, 'steamapps', 'common', 'dota 2 beta'))
+    seen = set()
+    for cand in candidates:
+        if cand.lower() in seen:
+            continue
+        seen.add(cand.lower())
+        found = normalize_path(cand)
+        if found:
+            return found
+    return None
+
+
+def game_is_running():
+    try:
+        out = subprocess.run(['tasklist', '/FI', 'IMAGENAME eq dota2.exe'],
+                             capture_output=True, text=True, timeout=20).stdout
+    except Exception:
+        return False
+    return 'dota2.exe' in out.lower()
+
+
+# ---------------------------------------------------------------- vpk
+
+class Vpk:
+    def __init__(self, dota_dir):
+        self.dir_path = os.path.join(dota_dir, 'pak01_dir.vpk')
+        with open(self.dir_path, 'rb') as f:
+            self.data = bytearray(f.read())
+        (self.sig, self.ver, self.tree_size, self.file_data,
+         self.arc_md5, self.other_md5, self.sig_size) = struct.unpack_from('<7I', self.data, 0)
+        if self.sig != 0x55AA1234:
+            fail('файл pak01_dir.vpk не похож на архив VPK')
+        self.tree = self.data[28:28 + self.tree_size]
+        self.section = self.data[28 + self.tree_size:28 + self.tree_size + self.arc_md5]
+        self.arc_end = 28 + self.tree_size + self.arc_md5
+
+    def archive_path(self, index):
+        return os.path.join(os.path.dirname(self.dir_path), 'pak01_%03d.vpk' % index)
+
+    def entry(self, name):
+        key = name.encode('utf-8') + b'\x00'
+        idx = self.tree.find(key)
+        if idx < 0:
+            return None
+        rec = idx + len(key)
+        crc, pad, folder, off, size = struct.unpack_from('<IHHII', self.tree, rec)
+        return {'rec': rec, 'crc': crc, 'pad': pad, 'folder': folder, 'off': off, 'size': size}
+
+    def set_entry_at(self, rec, crc, pad, folder, off, size):
+        struct.pack_into('<IHHII', self.tree, rec, crc, pad, folder, off, size)
+
+    def read(self, folder, off, size):
+        with open(self.archive_path(folder), 'rb') as f:
+            f.seek(off)
+            return f.read(size)
+
+    def write(self, folder, off, data):
+        with open(self.archive_path(folder), 'r+b') as f:
+            f.seek(off)
+            f.write(data)
+
+    def fractions(self):
+        out = []
+        for i in range(self.arc_md5 // FRACTION):
+            a, h, off, ln = struct.unpack_from('<HHII', self.section, i * FRACTION)
+            out.append({'i': i, 'archive': a, 'type': h, 'off': off, 'len': ln})
+        return out
+
+    def refresh_chunks(self, archive, ranges):
+        """Пересчитать хеши чанков архива, пересекающихся с изменёнными диапазонами."""
+        changed = 0
+        path = self.archive_path(archive)
+        for fr in self.fractions():
+            if fr['archive'] != archive:
+                continue
+            if not any(fr['off'] < o + l and o < fr['off'] + fr['len'] for o, l in ranges):
+                continue
+            with open(path, 'rb') as f:
+                f.seek(fr['off'])
+                blob = f.read(fr['len'])
+            if fr['type'] == MD5:
+                digest = hashlib.md5(blob).digest()[:16]
+            else:
+                import blake3
+                digest = blake3.blake3(blob).digest()[:16]
+            self.section[fr['i'] * FRACTION + 12:fr['i'] * FRACTION + 28] = digest
+            changed += 1
+        return changed
+
+    def refresh_checksums(self):
+        """Три суммы в хвосте: md5(tree) | md5(секция) | md5(файл[0 : arc_end+32]).
+
+        Третья сумма покрывает и первые две, поэтому её считают после того,
+        как первые две записаны в файл.
+        """
+        self.data[28:28 + self.tree_size] = self.tree
+        self.data[28 + self.tree_size:self.arc_end] = self.section
+        self.data[self.arc_end:self.arc_end + 16] = hashlib.md5(bytes(self.tree)).digest()
+        self.data[self.arc_end + 16:self.arc_end + 32] = hashlib.md5(bytes(self.section)).digest()
+        self.data[self.arc_end + 32:self.arc_end + 48] = \
+            hashlib.md5(bytes(self.data[:self.arc_end + 32])).digest()
+
+    def save(self):
+        with open(self.dir_path, 'wb') as f:
+            f.write(self.data)
+
+    def check_checksums(self):
+        tree_md5 = hashlib.md5(bytes(self.data[28:28 + self.tree_size])).digest()
+        section_md5 = hashlib.md5(bytes(self.data[28 + self.tree_size:self.arc_end])).digest()
+        whole_md5 = hashlib.md5(bytes(self.data[:self.arc_end + 32])).digest()
+        return (self.data[self.arc_end:self.arc_end + 16] == tree_md5
+                and self.data[self.arc_end + 16:self.arc_end + 32] == section_md5
+                and self.data[self.arc_end + 32:self.arc_end + 48] == whole_md5)
+
+
+def parse_localization_dir(vpk):
+    """{набор: {язык: запись}} для каталога resource/localization."""
+    marker = b'resource/localization\x00'
+    idx = vpk.tree.find(marker)
+    if idx < 0:
+        fail('в архиве нет каталога resource/localization')
+    pos = idx + len(marker)
+    out = {}
+    while True:
+        end = vpk.tree.find(b'\x00', pos)
+        if end < 0:
+            break
+        name = bytes(vpk.tree[pos:end]).decode('utf-8', 'replace')
+        if name == '':
+            break
+        rec = end + 1
+        if rec + 18 > len(vpk.tree):
+            break
+        crc, preload, folder, off, size, tail = struct.unpack_from('<IHHIIH', vpk.tree, rec)
+        if tail != 0xFFFF:
+            break
+        if folder > 100000 or size > 400 * 1024 * 1024 or off > 400 * 1024 * 1024:
+            break
+        pos = rec + 18 + preload
+        if '_' not in name:
+            continue
+        set_name, _, lang = name.rpartition('_')
+        if set_name and lang:
+            out.setdefault(set_name, {})[lang] = {
+                'rec': rec, 'crc': crc, 'pad': preload, 'folder': folder, 'off': off,
+                'size': size}
+    return out
+
+
+def token_map(text):
+    out = {}
+    for line in text.splitlines():
+        m = TOKEN_RE.match(line)
+        if m and m.group('key') not in ('lang', 'Language', 'Tokens'):
+            out.setdefault(m.group('key'), m.group('value'))
+    return out
+
+
+def escape_value(value):
+    return re.sub(r'(?<!\\)"', r'\\"', value)
+
+
+def merge_file(ru_text, wanted):
+    """Подставить переводы в русский файл набора, сохранив формат."""
+    newline = '\r\n' if '\r\n' in ru_text else '\n'
+    lines = ru_text.split('\r\n') if newline == '\r\n' else ru_text.split('\n')
+    positions = {}
+    gaps = {}
+    last = -1
+    for i, line in enumerate(lines):
+        m = TOKEN_RE.match(line)
+        if not m or m.group('key') in ('lang', 'Language', 'Tokens'):
+            continue
+        positions[m.group('key')] = (i, m)
+        gaps[m.group('gap')] = gaps.get(m.group('gap'), 0) + 1
+        last = i
+    added = []
+    for key, value in wanted.items():
+        if key in positions:
+            i, m = positions[key]
+            lines[i] = '%s"%s"%s"%s"' % (m.group('indent'), key, m.group('gap'),
+                                         escape_value(value))
+        else:
+            added.append((key, value))
+    if added:
+        gap = max(gaps.items(), key=lambda kv: kv[1])[0] if gaps else '\t\t\t\t\t\t'
+        block = ['\t\t"%s"%s"%s"' % (k, gap, escape_value(v)) for k, v in added]
+        at = last + 1 if last >= 0 else len(lines)
+        lines[at:at] = block
+    return newline.join(lines)
+
+
+# ---------------------------------------------------------------- установка
+
+def load_payload():
+    with open(os.path.join(APP_DIR, 'translations.json'), encoding='utf-8') as f:
+        translations = json.load(f)
+    with open(os.path.join(APP_DIR, 'english.json'), encoding='utf-8') as f:
+        english = json.load(f)
+    return translations, english
+
+
+def plan(vpk, loc, translations, english):
+    """Что именно будет записано. Возвращает список решений по наборам."""
+    plan_items = []
+    for set_name in SETS:
+        item = {'set': set_name, 'apply': {}, 'stale': [], 'valve': [], 'missing': [],
+                'donor': None, 'data': None, 'ru_entry': None, 'donor_entry': None}
+        if set_name not in loc or 'russian' not in loc[set_name]:
+            item['error'] = 'в архиве нет русского набора'
+            plan_items.append(item)
+            continue
+        if 'english' not in loc[set_name]:
+            item['error'] = 'в архиве нет английского набора'
+            plan_items.append(item)
+            continue
+        ru_entry = loc[set_name]['russian']
+        en_entry = loc[set_name]['english']
+        # a russian entry that shares its slot with another locale has already
+        # been redirected by an earlier install
+        shared = [lang for lang, e in loc[set_name].items()
+                  if lang != 'russian' and e['folder'] == ru_entry['folder']
+                  and e['off'] == ru_entry['off']]
+        if shared:
+            item['error'] = REDIRECTED
+            plan_items.append(item)
+            continue
+        ru_text = vpk.read(ru_entry['folder'], ru_entry['off'], ru_entry['size']).decode('utf-8-sig', 'replace')
+        en_text = vpk.read(en_entry['folder'], en_entry['off'], en_entry['size']).decode('utf-8-sig', 'replace')
+        en_now = token_map(en_text)
+        ru_now = token_map(ru_text)
+        snapshot = english.get(set_name, {})
+        for key, value in translations.get(set_name, {}).items():
+            if key not in en_now:
+                item['missing'].append(key)
+                continue
+            if key in snapshot and snapshot[key] != en_now[key]:
+                item['stale'].append(key)
+                continue
+            current = ru_now.get(key)
+            if current is not None and current != en_now[key]:
+                item['valve'].append(key)
+                continue
+            item['apply'][key] = value
+        merged = merge_file(ru_text, item['apply'])
+        data = merged.encode('utf-8')
+        if not data.startswith(b'\xef\xbb\xbf'):
+            data = b'\xef\xbb\xbf' + data
+        item['data'] = data
+        item['ru_entry'] = ru_entry
+        # донор: слот другого языка, минимальный из подходящих по размеру
+        donors = [(lang, e) for lang, e in loc[set_name].items()
+                  if lang not in ('russian', 'english') and e['size'] >= len(data)]
+        donors.sort(key=lambda t: t[1]['size'])
+        if donors:
+            item['donor'], item['donor_entry'] = donors[0]
+        else:
+            item['error'] = 'нет слота нужного размера (%d байт)' % len(data)
+        plan_items.append(item)
+    return plan_items
+
+
+def install(dota_dir, check_only=False):
+    vpk = Vpk(dota_dir)
+    loc = parse_localization_dir(vpk)
+    translations, english = load_payload()
+    items = plan(vpk, loc, translations, english)
+
+    say('Игра: %s' % dota_dir)
+    say('Наборов локализации в архиве: %d' % len(loc))
+    say()
+    say('%-24s %9s %9s %9s %9s' % ('набор', 'переводов', 'устарело', 'есть у Valve', 'нет ключа'))
+    total_apply = 0
+    for it in items:
+        if it.get('error'):
+            say('%-24s %s' % (it['set'], it['error']))
+            continue
+        say('%-24s %9d %9d %9d %9d' % (it['set'], len(it['apply']), len(it['stale']),
+                                        len(it['valve']), len(it['missing'])))
+        total_apply += len(it['apply'])
+    say()
+    say('Будет применено переводов: %d' % total_apply)
+
+    if check_only:
+        say('Режим проверки - файлы не изменялись.')
+        return
+
+    redirected = [it['set'] for it in items if it.get('error') == REDIRECTED]
+    if redirected:
+        manifest_path = os.path.join(BACKUP_DIR, 'manifest.json')
+        covered = set()
+        if os.path.isfile(manifest_path):
+            with open(manifest_path, encoding='utf-8') as f:
+                covered = set(json.load(f).get('sets', {}))
+        lost = [s for s in redirected if s not in covered]
+        if lost:
+            say()
+            say('ВНИМАНИЕ: наборы %s уже перенаправлены, но резервной копии для них'
+                % ', '.join(lost))
+            say('нет - uninstall.bat их не вернёт. Полный откат возможен только через')
+            say('проверку целостности файлов в Steam.')
+
+    if os.path.isdir(BACKUP_DIR):
+        say('Найдена предыдущая установка - сначала возвращаю исходные файлы.')
+        uninstall(dota_dir, quiet=True)
+
+    vpk = Vpk(dota_dir)
+    loc = parse_localization_dir(vpk)
+    items = plan(vpk, loc, translations, english)
+
+    manifest = {'version': 1, 'when': time.strftime('%Y-%m-%d %H:%M:%S'), 'sets': {}}
+    ranges_blob = bytearray()
+    written = []
+    for it in items:
+        if it.get('error'):
+            say('пропущен %-24s %s' % (it['set'], it['error']))
+            continue
+        donor = it['donor_entry']
+        data = it['data']
+        original = vpk.read(donor['folder'], donor['off'], len(data))
+        ranges_blob += original
+        vpk.write(donor['folder'], donor['off'], data)
+        ru = it['ru_entry']
+        vpk.set_entry_at(ru['rec'], zlib.crc32(data) & 0xFFFFFFFF, ru['pad'],
+                         donor['folder'], donor['off'], len(data))
+        manifest['sets'][it['set']] = {
+            'ru_entry': [ru['crc'], ru['pad'], ru['folder'], ru['off'], ru['size']],
+            'donor_lang': it['donor'],
+            'donor_entry': [donor['crc'], donor['pad'], donor['folder'], donor['off'], donor['size']],
+            'blob_off': len(ranges_blob) - len(data),
+            'blob_len': len(data),
+        }
+        written.append((donor['folder'], donor['off'], len(data)))
+        say('записан %-24s %7d байт (слот языка %s)' % (it['set'], len(data), it['donor']))
+
+    changed = {}
+    for folder, off, ln in written:
+        changed.setdefault(folder, []).append((off, ln))
+    for folder, ranges in changed.items():
+        n = vpk.refresh_chunks(folder, ranges)
+        say('архив %03d: пересчитано хешей чанков - %d' % (folder, n))
+    vpk.refresh_checksums()
+    vpk.save()
+
+    os.makedirs(BACKUP_DIR, exist_ok=True)
+    with open(os.path.join(BACKUP_DIR, 'manifest.json'), 'w', encoding='utf-8') as f:
+        json.dump(manifest, f, ensure_ascii=False, indent=1)
+    with open(os.path.join(BACKUP_DIR, 'ranges.bin'), 'wb') as f:
+        f.write(ranges_blob)
+
+    verify(dota_dir)
+
+
+def verify(dota_dir):
+    vpk = Vpk(dota_dir)
+    say()
+    if not vpk.check_checksums():
+        fail('контрольные суммы архива не сошлись после записи')
+    say('Контрольные суммы архива: OK')
+    manifest_path = os.path.join(BACKUP_DIR, 'manifest.json')
+    if os.path.isfile(manifest_path):
+        with open(manifest_path, encoding='utf-8') as f:
+            manifest = json.load(f)
+        loc = parse_localization_dir(vpk)
+        bad = 0
+        for set_name in manifest['sets']:
+            e = loc.get(set_name, {}).get('russian')
+            if e is None:
+                say('  ! нет записи %s' % set_name)
+                bad += 1
+                continue
+            data = vpk.read(e['folder'], e['off'], e['size'])
+            if (zlib.crc32(data) & 0xFFFFFFFF) != e['crc']:
+                say('  ! CRC не сошёлся: %s' % set_name)
+                bad += 1
+        if bad:
+            fail('проверка записей не прошла (%d)' % bad)
+        say('Записи локализации: OK (%d наборов)' % len(manifest['sets']))
+    say()
+    say('Готово. Запустите Dota 2 - ивент будет на русском.')
+
+
+def uninstall(dota_dir, quiet=False):
+    manifest_path = os.path.join(BACKUP_DIR, 'manifest.json')
+    blob_path = os.path.join(BACKUP_DIR, 'ranges.bin')
+    if not os.path.isfile(manifest_path) or not os.path.isfile(blob_path):
+        if not quiet:
+            say('Резервных копий нет - устанавливать нечего.')
+        return
+    with open(manifest_path, encoding='utf-8') as f:
+        manifest = json.load(f)
+    with open(blob_path, 'rb') as f:
+        blob = f.read()
+
+    vpk = Vpk(dota_dir)
+    loc = parse_localization_dir(vpk)
+    written = []
+    for set_name, info in manifest['sets'].items():
+        donor = info['donor_entry']
+        now = loc.get(set_name, {}).get(info['donor_lang'])
+        if now is None or now['folder'] != donor[2] or now['off'] != donor[3] \
+                or now['size'] != donor[4]:
+            fail('игра обновилась после установки (%s). Верните файлы через Steam:'
+                 '\n  Свойства игры -> Установленные файлы -> Проверить целостность' % set_name)
+        data = blob[info['blob_off']:info['blob_off'] + info['blob_len']]
+        vpk.write(donor[2], donor[3], data)
+        ru = info['ru_entry']
+        ru_now = loc.get(set_name, {}).get('russian')
+        if ru_now is None:
+            fail('в дереве нет русского набора %s' % set_name)
+        vpk.set_entry_at(ru_now['rec'], ru[0], ru[1], ru[2], ru[3], ru[4])
+        written.append((donor[2], donor[3], info['blob_len']))
+        if not quiet:
+            say('восстановлен %-24s' % set_name)
+    changed = {}
+    for folder, off, ln in written:
+        changed.setdefault(folder, []).append((off, ln))
+    for folder, ranges in changed.items():
+        vpk.refresh_chunks(folder, ranges)
+    vpk.refresh_checksums()
+    vpk.save()
+    shutil.rmtree(BACKUP_DIR, ignore_errors=True)
+    if not quiet:
+        vpk = Vpk(dota_dir)
+        say()
+        say('Контрольные суммы архива: %s' % ('OK' if vpk.check_checksums() else 'НЕ СОШЛИСЬ'))
+        say('Исходные файлы возвращены.')
+
+
+def main():
+    sys.stdout.reconfigure(encoding='utf-8', errors='replace')
+    args = sys.argv[1:]
+    say('Русская локализация ивента Dota 2 «Балаган безумия»')
+    say('-' * 52)
+
+    dota_dir = None
+    if '--path' in args:
+        idx = args.index('--path')
+        if idx + 1 >= len(args):
+            fail('после --path нужно указать папку игры')
+        dota_dir = normalize_path(args[idx + 1])
+        if not dota_dir:
+            fail('по указанному пути игра не найдена')
+    else:
+        for a in args:
+            if not a.startswith('--'):
+                dota_dir = normalize_path(a)
+                if dota_dir:
+                    break
+        if not dota_dir:
+            dota_dir = find_game()
+    if not dota_dir:
+        say('Не удалось найти папку Dota 2 автоматически.')
+        say('Перетащите папку игры на файл install.bat или запустите:')
+        say('  install.bat --path "C:\\путь\\к\\dota 2 beta"')
+        write_log()
+        sys.exit(1)
+
+    if '--uninstall' in args:
+        uninstall(dota_dir)
+        write_log()
+        return
+    if '--check' not in args and game_is_running():
+        say('Игра сейчас запущена. Закройте Dota 2 и запустите установку ещё раз.')
+        write_log()
+        sys.exit(1)
+    try:
+        install(dota_dir, check_only='--check' in args)
+    except PermissionError:
+        fail('нет доступа к файлам игры - закройте Dota 2 и Steam, затем повторите')
+    write_log()
+
+
+if __name__ == '__main__':
+    main()
