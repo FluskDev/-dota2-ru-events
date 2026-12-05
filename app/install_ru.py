@@ -398,6 +398,24 @@ def plan(vpk, loc, translations, english):
     return plan_items
 
 
+def backup_matches(loc, manifest):
+    """True when the backup belongs to the build that is installed right now.
+
+    After a game update the archives are replaced, so the donor slots recorded
+    in the manifest no longer exist - such a backup cannot be used.
+    """
+    sets = manifest.get('sets', {})
+    if not sets:
+        return False
+    for set_name, info in sets.items():
+        donor = info['donor_entry']
+        now = loc.get(set_name, {}).get(info['donor_lang'])
+        if now is None or now['folder'] != donor[2] or now['off'] != donor[3] \
+                or now['size'] != donor[4]:
+            return False
+    return True
+
+
 def install(dota_dir, check_only=False):
     vpk = Vpk(dota_dir)
     loc = parse_localization_dir(vpk)
@@ -439,8 +457,17 @@ def install(dota_dir, check_only=False):
             say('проверку целостности файлов в Steam.')
 
     if os.path.isdir(BACKUP_DIR):
-        say('Найдена предыдущая установка - сначала возвращаю исходные файлы.')
-        uninstall(dota_dir, quiet=True)
+        manifest_path = os.path.join(BACKUP_DIR, 'manifest.json')
+        old_manifest = None
+        if os.path.isfile(manifest_path):
+            with open(manifest_path, encoding='utf-8') as f:
+                old_manifest = json.load(f)
+        if old_manifest and backup_matches(loc, old_manifest):
+            say('Найдена предыдущая установка - сначала возвращаю исходные файлы.')
+            uninstall(dota_dir, quiet=True)
+        else:
+            say('Найдена резервная копия от старой версии игры - она не подходит, удаляю.')
+            shutil.rmtree(BACKUP_DIR, ignore_errors=True)
 
     vpk = Vpk(dota_dir)
     loc = parse_localization_dir(vpk)
@@ -474,6 +501,20 @@ def install(dota_dir, check_only=False):
     changed = {}
     for folder, off, ln in written:
         changed.setdefault(folder, []).append((off, ln))
+    # remember the original hashes of the chunks we are about to change, so the
+    # uninstall can put them back and then prove the archives are original
+    saved_chunks = []
+    for folder, ranges in changed.items():
+        for fr in vpk.fractions():
+            if fr['archive'] != folder:
+                continue
+            if not any(fr['off'] < o + l and o < fr['off'] + fr['len'] for o, l in ranges):
+                continue
+            i = fr['i']
+            saved_chunks.append([folder, i, bytes(vpk.section[i * FRACTION + 12:i * FRACTION + 28]).hex()])
+    manifest['chunks'] = saved_chunks
+    manifest['checksums'] = [
+        bytes(vpk.data[vpk.arc_end + k * 16:vpk.arc_end + k * 16 + 16]).hex() for k in range(3)]
     for folder, ranges in changed.items():
         n = vpk.refresh_chunks(folder, ranges)
         say('архив %03d: пересчитано хешей чанков - %d' % (folder, n))
@@ -496,9 +537,11 @@ def verify(dota_dir):
         fail('контрольные суммы архива не сошлись после записи')
     say('Контрольные суммы архива: OK')
     manifest_path = os.path.join(BACKUP_DIR, 'manifest.json')
+    written_sets = 0
     if os.path.isfile(manifest_path):
         with open(manifest_path, encoding='utf-8') as f:
             manifest = json.load(f)
+        written_sets = len(manifest['sets'])
         loc = parse_localization_dir(vpk)
         bad = 0
         for set_name in manifest['sets']:
@@ -513,8 +556,14 @@ def verify(dota_dir):
                 bad += 1
         if bad:
             fail('проверка записей не прошла (%d)' % bad)
-        say('Записи локализации: OK (%d наборов)' % len(manifest['sets']))
+        if written_sets:
+            say('Записи локализации: OK (%d наборов)' % written_sets)
     say()
+    if not written_sets:
+        say('Ничего не записано: русские наборы уже перенаправлены, а резервной')
+        say('копии для них нет. Чтобы получить установку с возможностью отката,')
+        say('проверьте целостность файлов в Steam и запустите install.bat заново.')
+        return
     say('Готово. Запустите Dota 2 - ивент будет на русском.')
 
 
@@ -532,14 +581,16 @@ def uninstall(dota_dir, quiet=False):
 
     vpk = Vpk(dota_dir)
     loc = parse_localization_dir(vpk)
+    if not backup_matches(loc, manifest):
+        say('Игра обновилась после установки - резервная копия устарела.')
+        say('Скорее всего, обновление уже вернуло оригинальные файлы и патч снят.')
+        say('Чтобы навести порядок: Steam -> Dota 2 -> Свойства -> Установленные файлы ->')
+        say('«Проверить целостность файлов игры». После этого запустите install.bat заново.')
+        shutil.rmtree(BACKUP_DIR, ignore_errors=True)
+        return
     written = []
     for set_name, info in manifest['sets'].items():
         donor = info['donor_entry']
-        now = loc.get(set_name, {}).get(info['donor_lang'])
-        if now is None or now['folder'] != donor[2] or now['off'] != donor[3] \
-                or now['size'] != donor[4]:
-            fail('игра обновилась после установки (%s). Верните файлы через Steam:'
-                 '\n  Свойства игры -> Установленные файлы -> Проверить целостность' % set_name)
         data = blob[info['blob_off']:info['blob_off'] + info['blob_len']]
         vpk.write(donor[2], donor[3], data)
         ru = info['ru_entry']
@@ -550,19 +601,48 @@ def uninstall(dota_dir, quiet=False):
         written.append((donor[2], donor[3], info['blob_len']))
         if not quiet:
             say('восстановлен %-24s' % set_name)
-    changed = {}
-    for folder, off, ln in written:
-        changed.setdefault(folder, []).append((off, ln))
-    for folder, ranges in changed.items():
-        vpk.refresh_chunks(folder, ranges)
-    vpk.refresh_checksums()
+    # put the original chunk hashes and checksums back, then prove that the
+    # archives really hold the original bytes
+    vpk.data[28:28 + vpk.tree_size] = vpk.tree
+    vpk.data[28 + vpk.tree_size:vpk.arc_end] = vpk.section
+    for _folder, index, digest in manifest.get('chunks', []):
+        vpk.section[index * FRACTION + 12:index * FRACTION + 28] = bytes.fromhex(digest)
+    vpk.data[28 + vpk.tree_size:vpk.arc_end] = vpk.section
+    saved = manifest.get('checksums')
+    if saved:
+        for k, digest in enumerate(saved):
+            vpk.data[vpk.arc_end + k * 16:vpk.arc_end + k * 16 + 16] = bytes.fromhex(digest)
+    else:
+        vpk.refresh_checksums()
     vpk.save()
     shutil.rmtree(BACKUP_DIR, ignore_errors=True)
     if not quiet:
         vpk = Vpk(dota_dir)
         say()
-        say('Контрольные суммы архива: %s' % ('OK' if vpk.check_checksums() else 'НЕ СОШЛИСЬ'))
-        say('Исходные файлы возвращены.')
+        ok = vpk.check_checksums()
+        bad = 0
+        for folder, index, digest in manifest.get('chunks', []):
+            fr = None
+            for item in vpk.fractions():
+                if item['i'] == index:
+                    fr = item
+                    break
+            if fr is None:
+                continue
+            with open(vpk.archive_path(folder), 'rb') as f:
+                f.seek(fr['off'])
+                chunk = f.read(fr['len'])
+            got = (hashlib.md5(chunk).digest() if fr['type'] == MD5
+                   else __import__('blake3').blake3(chunk).digest())[:16]
+            if got.hex() != digest:
+                bad += 1
+        say('Контрольные суммы архива: %s' % ('OK' if ok else 'НЕ СОШЛИСЬ'))
+        if bad:
+            say('ВНИМАНИЕ: %d фрагментов архива не совпадают с оригиналом - игра' % bad)
+            say('обновилась после установки. Верните файлы через Steam: Свойства игры ->')
+            say('Установленные файлы -> «Проверить целостность файлов игры».')
+        else:
+            say('Исходные файлы возвращены и проверены.')
 
 
 def main():
