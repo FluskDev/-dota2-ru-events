@@ -38,6 +38,13 @@ def _state_dir():
 BACKUP_DIR = os.path.join(_state_dir(), 'backup')
 LOG_PATH = os.path.join(_state_dir(), 'install_log.txt')
 
+# старые версии установщика держали резервную копию рядом с install.bat;
+# если она есть, а новой нет - работаем с ней, чтобы откат не потерялся
+LEGACY_BACKUP_DIR = os.path.join(ROOT, 'backup')
+if not os.path.isfile(os.path.join(BACKUP_DIR, 'manifest.json')) \
+        and os.path.isfile(os.path.join(LEGACY_BACKUP_DIR, 'manifest.json')):
+    BACKUP_DIR = LEGACY_BACKUP_DIR
+
 SETS = ['dark_carnival_game_mode', 'richpresence', 'dota', 'items',
         'abilities', 'leagues', 'hero_lore']
 
@@ -326,6 +333,9 @@ def scan_value(parts, i, j):
     return ''.join(out), len(parts)
 
 
+STRUCTURAL_KEYS = {'lang', 'Language', 'Tokens'}
+
+
 def find_entries(parts):
     """[(key, start, end)] - end не включается, запись может занять несколько строк."""
     entries = []
@@ -341,17 +351,70 @@ def find_entries(parts):
         if stripped.startswith('"'):
             offset = match.start(2) + (len(rest) - len(stripped))
             _value, end = scan_value(parts, i, offset + 1)
+        elif key in STRUCTURAL_KEYS:
+            # у служебных ключей значения нет: следующая строка - уже другая запись
+            end = i + 1
         else:
-            end = len(parts)
+            # значение может начинаться на следующей строке
+            end = i + 1
             for j in range(i + 1, len(parts)):
                 head = parts[j].rstrip('\r').lstrip()
+                if not head:
+                    continue
                 if head.startswith('"'):
                     pos = len(parts[j]) - len(parts[j].lstrip())
                     _value, end = scan_value(parts, j, pos + 1)
-                    break
+                break
         entries.append((key, i, end))
         i = end
     return entries
+
+
+def tokens_block(parts):
+    """(open_line, close_line) блока Tokens; (None, None), если блока нет.
+
+    Скобки считаются с учётом строк в кавычках и комментариев: в значениях
+    встречаются плейсхолдеры вида {s:player_name}, и простой подсчёт соврёт.
+    """
+    open_line = None
+    for i, line in enumerate(parts):
+        if re.match(r'^[ \t]*"Tokens"[ \t]*$', line.rstrip('\r')):
+            for j in range(i + 1, len(parts)):
+                if parts[j].strip().startswith('{'):
+                    open_line = j
+                    break
+            break
+    if open_line is None:
+        return None, None
+    depth = 0
+    in_string = False
+    for i in range(open_line, len(parts)):
+        line = parts[i]
+        j = 0
+        while j < len(line):
+            ch = line[j]
+            if in_string:
+                if ch == '\\':
+                    j += 2
+                    continue
+                if ch == '"':
+                    in_string = False
+                j += 1
+                continue
+            if ch == '"':
+                in_string = True
+                j += 1
+                continue
+            if ch == '/' and line[j:j + 2] == '//':
+                break
+            if ch == '{':
+                depth += 1
+            elif ch == '}':
+                depth -= 1
+                if depth == 0:
+                    return open_line, i
+            j += 1
+    return open_line, None
 
 
 def merge_file(text, values):
@@ -360,6 +423,7 @@ def merge_file(text, values):
     Файл режется по LF (смешанные переводы строк у Valve), а записи
     отслеживаются целиком: значение может идти несколько строк, и при
     построчном разборе такой ключ не нашёлся бы и добавился бы второй раз.
+    Новые ключи попадают внутрь блока Tokens - снаружи игра их не видит.
     """
     parts = text.split('\n')
     entries = find_entries(parts)
@@ -367,14 +431,18 @@ def merge_file(text, values):
     known = {entry[0] for entry in entries}
     crlf = sum(1 for p in parts if p.endswith('\r'))
     cr = '\r' if crlf * 2 >= len(parts) else ''
+    open_line, close_line = tokens_block(parts)
 
     out = []
     done = set()
+    insert_at = None
     i = 0
     while i < len(parts):
         entry = starts.get(i)
         if entry is None:
             out.append(parts[i])
+            if open_line is not None and i == open_line:
+                insert_at = len(out)
             i += 1
             continue
         key, _start, end = entry
@@ -385,18 +453,21 @@ def merge_file(text, values):
             done.add(key)
         else:
             out.extend(parts[i:end])
+        if open_line is not None and close_line is not None and open_line < i < close_line:
+            insert_at = len(out)
         i = end
 
     missing = [(k, v) for k, v in values.items() if k not in known]
     if missing:
         gap = '\t\t' if any(p.strip() == '{' for p in parts[:6]) else '\t'
         block = ['%s"%s"\t\t"%s"%s' % (gap, k, escape_value(v), cr) for k, v in missing]
-        at = len(out)
-        for index in range(len(out) - 1, -1, -1):
-            if out[index].strip() == '}':
-                at = index
-                break
-        out[at:at] = block
+        if insert_at is None:
+            insert_at = len(out)
+            for index in range(len(out) - 1, -1, -1):
+                if out[index].strip() == '}':
+                    insert_at = index
+                    break
+        out[insert_at:insert_at] = block
     return '\n'.join(out)
 
 
@@ -489,17 +560,22 @@ def backup_matches(loc, manifest):
 
 
 def check_tree(vpk, loc):
-    """Записи дерева должны соответствовать байтам в архивах.
+    """Пакет должен быть целым, а записи дерева - соответствовать архивам.
 
     После обновления игры часть архивов заменяется, а дерево - нет, и
-    запись начинает указывать на чужой файл. Клиент читает не то и может
-    упасть. Такое состояние чинится проверкой целостности в Steam.
+    запись начинает указывать на чужой файл. Клиент читает не то и падает с
+    «Content file pak01.vpk is corrupt». Такое состояние чинится проверкой
+    целостности в Steam.
     """
     broken = []
+    if not vpk.check_checksums():
+        broken.append('pak01_dir.vpk (контрольные суммы)')
     for set_name, langs in loc.items():
         for lang, e in langs.items():
             if lang != 'russian':
                 continue
+            if e['pad'] or e['folder'] == 0x7FFF:
+                continue        # данные лежат в самом дереве, CRC считается иначе
             try:
                 blob = vpk.read(e['folder'], e['off'], e['size'])
             except OSError:
