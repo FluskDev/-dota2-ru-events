@@ -298,34 +298,106 @@ def escape_value(value):
     return re.sub(r'(?<!\\)"', r'\\"', value)
 
 
-def merge_file(ru_text, wanted):
-    """Подставить переводы в русский файл набора, сохранив формат."""
-    newline = '\r\n' if '\r\n' in ru_text else '\n'
-    lines = ru_text.split('\r\n') if newline == '\r\n' else ru_text.split('\n')
-    positions = {}
-    gaps = {}
-    last = -1
-    for i, line in enumerate(lines):
-        m = TOKEN_RE.match(line)
-        if not m or m.group('key') in ('lang', 'Language', 'Tokens'):
+KEY_LINE = re.compile(r'^[ \t]*"((?:[^"\\]|\\.)*)"[ \t]*(.*)$')
+
+
+def escape_value(value):
+    return re.sub(r'(?<!\\)"', r'\\"', value)
+
+
+def scan_value(parts, i, j):
+    """Прочитать значение в кавычках, которое может продолжаться на других строках."""
+    out = []
+    while i < len(parts):
+        part = parts[i]
+        while j < len(part):
+            ch = part[j]
+            if ch == '\\' and j + 1 < len(part):
+                out.append(part[j:j + 2])
+                j += 2
+                continue
+            if ch == '"':
+                return ''.join(out), i + 1
+            out.append(ch)
+            j += 1
+        out.append('\n')
+        i += 1
+        j = 0
+    return ''.join(out), len(parts)
+
+
+def find_entries(parts):
+    """[(key, start, end)] - end не включается, запись может занять несколько строк."""
+    entries = []
+    i = 0
+    while i < len(parts):
+        match = KEY_LINE.match(parts[i].rstrip('\r'))
+        if not match:
+            i += 1
             continue
-        positions[m.group('key')] = (i, m)
-        gaps[m.group('gap')] = gaps.get(m.group('gap'), 0) + 1
-        last = i
-    added = []
-    for key, value in wanted.items():
-        if key in positions:
-            i, m = positions[key]
-            lines[i] = '%s"%s"%s"%s"' % (m.group('indent'), key, m.group('gap'),
-                                         escape_value(value))
+        key = match.group(1)
+        rest = match.group(2)
+        stripped = rest.lstrip()
+        if stripped.startswith('"'):
+            offset = match.start(2) + (len(rest) - len(stripped))
+            _value, end = scan_value(parts, i, offset + 1)
         else:
-            added.append((key, value))
-    if added:
-        gap = max(gaps.items(), key=lambda kv: kv[1])[0] if gaps else '\t\t\t\t\t\t'
-        block = ['\t\t"%s"%s"%s"' % (k, gap, escape_value(v)) for k, v in added]
-        at = last + 1 if last >= 0 else len(lines)
-        lines[at:at] = block
-    return newline.join(lines)
+            end = len(parts)
+            for j in range(i + 1, len(parts)):
+                head = parts[j].rstrip('\r').lstrip()
+                if head.startswith('"'):
+                    pos = len(parts[j]) - len(parts[j].lstrip())
+                    _value, end = scan_value(parts, j, pos + 1)
+                    break
+        entries.append((key, i, end))
+        i = end
+    return entries
+
+
+def merge_file(text, values):
+    """Подставить переводы в файл набора.
+
+    Файл режется по LF (смешанные переводы строк у Valve), а записи
+    отслеживаются целиком: значение может идти несколько строк, и при
+    построчном разборе такой ключ не нашёлся бы и добавился бы второй раз.
+    """
+    parts = text.split('\n')
+    entries = find_entries(parts)
+    starts = {entry[1]: entry for entry in entries}
+    known = {entry[0] for entry in entries}
+    crlf = sum(1 for p in parts if p.endswith('\r'))
+    cr = '\r' if crlf * 2 >= len(parts) else ''
+
+    out = []
+    done = set()
+    i = 0
+    while i < len(parts):
+        entry = starts.get(i)
+        if entry is None:
+            out.append(parts[i])
+            i += 1
+            continue
+        key, _start, end = entry
+        if key in values and key not in done:
+            indent = parts[i][:len(parts[i]) - len(parts[i].lstrip())]
+            tail = '\r' if parts[end - 1].endswith('\r') else ''
+            out.append('%s"%s"\t\t"%s"%s' % (indent, key, escape_value(values[key]), tail))
+            done.add(key)
+        else:
+            out.extend(parts[i:end])
+        i = end
+
+    missing = [(k, v) for k, v in values.items() if k not in known]
+    if missing:
+        gap = '\t\t' if any(p.strip() == '{' for p in parts[:6]) else '\t'
+        block = ['%s"%s"\t\t"%s"%s' % (gap, k, escape_value(v), cr) for k, v in missing]
+        at = len(out)
+        for index in range(len(out) - 1, -1, -1):
+            if out[index].strip() == '}':
+                at = index
+                break
+        out[at:at] = block
+    return '\n'.join(out)
 
 
 # ---------------------------------------------------------------- установка
@@ -416,6 +488,28 @@ def backup_matches(loc, manifest):
     return True
 
 
+def check_tree(vpk, loc):
+    """Записи дерева должны соответствовать байтам в архивах.
+
+    После обновления игры часть архивов заменяется, а дерево - нет, и
+    запись начинает указывать на чужой файл. Клиент читает не то и может
+    упасть. Такое состояние чинится проверкой целостности в Steam.
+    """
+    broken = []
+    for set_name, langs in loc.items():
+        for lang, e in langs.items():
+            if lang != 'russian':
+                continue
+            try:
+                blob = vpk.read(e['folder'], e['off'], e['size'])
+            except OSError:
+                broken.append('%s_%s' % (set_name, lang))
+                continue
+            if (zlib.crc32(blob) & 0xFFFFFFFF) != e['crc']:
+                broken.append('%s_%s' % (set_name, lang))
+    return broken
+
+
 def install(dota_dir, check_only=False):
     vpk = Vpk(dota_dir)
     loc = parse_localization_dir(vpk)
@@ -439,6 +533,17 @@ def install(dota_dir, check_only=False):
 
     if check_only:
         say('Режим проверки - файлы не изменялись.')
+        return
+
+    broken = check_tree(vpk, loc)
+    if broken:
+        say()
+        say('Файлы игры сейчас в несогласованном состоянии (не совпадают: %s).'
+            % ', '.join(broken[:6]))
+        say('Так бывает, если игру обновили поверх установленного патча.')
+        say('Что делать: Steam -> Dota 2 -> Свойства -> Установленные файлы ->')
+        say('«Проверить целостность файлов игры». После этого запустите install.bat.')
+        write_log()
         return
 
     redirected = [it['set'] for it in items if it.get('error') == REDIRECTED]
@@ -527,7 +632,41 @@ def install(dota_dir, check_only=False):
     with open(os.path.join(BACKUP_DIR, 'ranges.bin'), 'wb') as f:
         f.write(ranges_blob)
 
+    patch_addon_name(dota_dir)
+
     verify(dota_dir)
+
+
+def addon_file(dota_dir):
+    return os.path.join(dota_dir, '..', 'dota_addons', 'dark_carnival', 'resource',
+                        'addon_russian.txt')
+
+
+def patch_addon_name(dota_dir):
+    """Add the russian name of the game mode to the addon's own file.
+
+    The addon ships one file per language and the russian one is empty, so the
+    mode shows up as "Dark Carnival" in the game mode list.
+    """
+    path = addon_file(dota_dir)
+    if not os.path.exists(path):
+        return
+    with open(path, encoding='utf-8-sig') as f:
+        text = f.read()
+    if '"addon_game_name"' in text:
+        return
+    backup = os.path.join(BACKUP_DIR, 'addon_russian.txt')
+    if not os.path.exists(backup):
+        shutil.copy2(path, backup)
+    lines = text.split('\r\n') if '\r\n' in text else text.split('\n')
+    newline = '\r\n' if '\r\n' in text else '\n'
+    for index, line in enumerate(lines):
+        if line.strip() == '{':
+            lines.insert(index + 1, '\t\t"addon_game_name"\t\t\t\t\t\t\t\t"Балаган безумия"')
+            break
+    with open(path, 'wb') as f:
+        f.write(b'\xef\xbb\xbf' + newline.join(lines).encode('utf-8'))
+    say('добавлено название режима в addon_russian.txt')
 
 
 def verify(dota_dir):
@@ -560,9 +699,10 @@ def verify(dota_dir):
             say('Записи локализации: OK (%d наборов)' % written_sets)
     say()
     if not written_sets:
-        say('Ничего не записано: русские наборы уже перенаправлены, а резервной')
-        say('копии для них нет. Чтобы получить установку с возможностью отката,')
-        say('проверьте целостность файлов в Steam и запустите install.bat заново.')
+        say('Ничего не записано: русские наборы уже перенаправлены на прошлую')
+        say('установку, а откатить её уже нечем (игра обновлялась). Что делать:')
+        say('Steam -> Dota 2 -> Свойства -> Установленные файлы ->')
+        say('«Проверить целостность файлов игры», затем запустите install.bat заново.')
         return
     say('Готово. Запустите Dota 2 - ивент будет на русском.')
 
@@ -615,6 +755,9 @@ def uninstall(dota_dir, quiet=False):
     else:
         vpk.refresh_checksums()
     vpk.save()
+    addon_backup = os.path.join(BACKUP_DIR, 'addon_russian.txt')
+    if os.path.exists(addon_backup):
+        shutil.copy2(addon_backup, addon_file(dota_dir))
     shutil.rmtree(BACKUP_DIR, ignore_errors=True)
     if not quiet:
         vpk = Vpk(dota_dir)
