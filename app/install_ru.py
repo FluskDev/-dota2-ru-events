@@ -50,13 +50,6 @@ SETS = ['dark_carnival_game_mode', 'richpresence', 'dota', 'items',
 
 REDIRECTED = 'русский набор уже перенаправлен - сначала uninstall'
 
-# Каталог с нашими файлами локализации. Он лежит рядом с папками игры, но
-# Steam о нём не знает, поэтому обновления его не трогают. Чтобы клиент взял
-# файлы оттуда, а не из pak01.vpk, каталог добавляется первым в список путей
-# поиска в gameinfo.gi (у каждого языкового слоя игры свой gameinfo.gi).
-OVERRIDE_DIR_NAME = 'dota_ru'
-GAMEINFO_FILES = ('dota', 'dota_russian', 'dota_koreana', 'dota_schinese', 'dota_lv')
-
 FRACTION = 28          # размер записи в секции хешей чанков
 MD5, BLAKE3 = 0, 1
 TOKEN_RE = re.compile(
@@ -480,105 +473,6 @@ def merge_file(text, values):
 
 # ---------------------------------------------------------------- установка
 
-def game_root(dota_dir):
-    """Корень игры - папка, где лежат dota/, core/ и dota_addons/."""
-    return os.path.dirname(dota_dir)
-
-
-def override_dir(dota_dir):
-    return os.path.join(game_root(dota_dir), OVERRIDE_DIR_NAME)
-
-
-def gameinfo_path(dota_dir, layer):
-    return os.path.join(game_root(dota_dir), layer, 'gameinfo.gi')
-
-
-def write_override_files(dota_dir, files):
-    """Разложить файлы локализации в наш каталог (Steam его не трогает)."""
-    base = override_dir(dota_dir)
-    for rel, data in files.items():
-        path = os.path.join(base, rel.replace('/', os.sep))
-        os.makedirs(os.path.dirname(path), exist_ok=True)
-        with open(path, 'wb') as f:
-            f.write(data)
-    return base
-
-
-def patch_gameinfo(dota_dir):
-    """Поставить наш каталог первым путём поиска во всех gameinfo.gi игры.
-
-    У каждого языкового слоя (dota, dota_russian, ...) свой gameinfo.gi, и
-    клиент берёт тот, что соответствует текущему языку. Поэтому правим все.
-    """
-    changed = []
-    for layer in GAMEINFO_FILES:
-        path = gameinfo_path(dota_dir, layer)
-        if not os.path.isfile(path):
-            continue
-        with open(path, encoding='utf-8', errors='replace', newline='') as f:
-            text = f.read()
-        # путь должен совпасть целиком: 'dota_ru' встречается и в 'dota_russian'
-        if re.search(r'(?m)^[ \t]*Game[ \t]+%s[ \t]*$' % re.escape(OVERRIDE_DIR_NAME), text):
-            continue
-        bak = os.path.join(BACKUP_DIR, 'gameinfo', layer + '.gameinfo.gi')
-        os.makedirs(os.path.dirname(bak), exist_ok=True)
-        if not os.path.exists(bak):
-            shutil.copy2(path, bak)
-        i = text.find('SearchPaths')
-        if i < 0:
-            continue
-        j = text.find('{', i)
-        if j < 0:
-            continue
-        if '\r\n' in text:
-            entry = '\r\n\t\t\tGame\t\t\t\t%s\r\n' % OVERRIDE_DIR_NAME
-        else:
-            entry = '\n\t\t\tGame\t\t\t\t%s\n' % OVERRIDE_DIR_NAME
-        text = text[:j + 1] + entry + text[j + 1:]
-        with open(path, 'w', encoding='utf-8', errors='replace', newline='') as f:
-            f.write(text)
-        changed.append(layer)
-    return changed
-
-
-def restore_gameinfo(dota_dir):
-    """Вернуть исходные gameinfo.gi."""
-    bak_dir = os.path.join(BACKUP_DIR, 'gameinfo')
-    if not os.path.isdir(bak_dir):
-        return 0
-    restored = 0
-    for name in os.listdir(bak_dir):
-        layer = name[:-len('.gameinfo.gi')] if name.endswith('.gameinfo.gi') else name
-        path = gameinfo_path(dota_dir, layer)
-        if os.path.exists(path):
-            shutil.copy2(os.path.join(bak_dir, name), path)
-            restored += 1
-    shutil.rmtree(bak_dir, ignore_errors=True)
-    return restored
-
-
-def install_path_method(dota_dir):
-    """Положить переводы в отдельный каталог и подключить его через gameinfo.gi.
-
-    Архивы игры при этом не трогаются, поэтому обновления Steam не могут
-    сломать установку.
-    """
-    vpk = Vpk(dota_dir)
-    loc = parse_localization_dir(vpk)
-    translations, english = load_payload()
-    items = plan(vpk, loc, translations, english)
-    files = {}
-    for it in items:
-        if it.get('error'):
-            say('  пропущен %-24s %s' % (it['set'], it['error']))
-            continue
-        files['resource/localization/%s_russian.txt' % it['set']] = it['data']
-    base = write_override_files(dota_dir, files)
-    changed = patch_gameinfo(dota_dir)
-    say('файлов записано в %s: %d' % (base, len(files)))
-    say('gameinfo.gi обновлён: %s' % (', '.join(changed) if changed else 'ничего'))
-
-
 def load_payload():
     with open(os.path.join(APP_DIR, 'translations.json'), encoding='utf-8') as f:
         translations = json.load(f)
@@ -648,19 +542,25 @@ def plan(vpk, loc, translations, english):
 
 
 def backup_matches(loc, manifest):
-    """True when the backup belongs to the build that is installed right now.
+    """Резервная копия применима, только если патч всё ещё стоит в дереве.
 
-    After a game update the archives are replaced, so the donor slots recorded
-    in the manifest no longer exist - such a backup cannot be used.
+    После установки русская запись набора смотрит в слот донора. Если игра
+    обновилась, дерево и слоты другие, и восстанавливать по старой копии
+    нельзя - иначе в дерево попадут чужие смещения и пакет станет битым.
     """
     sets = manifest.get('sets', {})
     if not sets:
         return False
     for set_name, info in sets.items():
         donor = info['donor_entry']
-        now = loc.get(set_name, {}).get(info['donor_lang'])
-        if now is None or now['folder'] != donor[2] or now['off'] != donor[3] \
-                or now['size'] != donor[4]:
+        now = loc.get(set_name, {}).get('russian')
+        if now is None:
+            return False
+        if (now['folder'], now['off'], now['size']) != (donor[2], donor[3], donor[4]):
+            return False
+        other = loc.get(set_name, {}).get(info['donor_lang'])
+        if other is None or (other['folder'], other['off'], other['size']) != \
+                (donor[2], donor[3], donor[4]):
             return False
     return True
 
@@ -692,6 +592,64 @@ def check_tree(vpk, loc):
     return broken
 
 
+def restore_stale_donors(vpk, loc):
+    """Вернуть оригинальные байты в слоты, которые занимала прошлая установка.
+
+    После обновления игры Steam перекачивает не все архивы: в тех, чьё
+    содержимое не менялось, остаётся наш прошлый перевод, а дерево уже новое -
+    и хеши чанков не сходятся, игра падает с «Content file ... is corrupt».
+
+    Оригинальные байты лежат в резервной копии (ranges.bin), поэтому слот можно
+    вернуть самому, без проверки целостности в Steam.
+
+    Возвращает список восстановленных диапазонов (архив, смещение, длина).
+    """
+    manifest_path = os.path.join(BACKUP_DIR, 'manifest.json')
+    blob_path = os.path.join(BACKUP_DIR, 'ranges.bin')
+    if not (os.path.isfile(manifest_path) and os.path.isfile(blob_path)):
+        return []
+    with open(manifest_path, encoding='utf-8') as f:
+        manifest = json.load(f)
+    with open(blob_path, 'rb') as f:
+        blob = f.read()
+
+    ranges = []
+    fixed = []
+    for set_name, info in manifest.get('sets', {}).items():
+        donor = info['donor_entry']
+        ru = loc.get(set_name, {}).get('russian')
+        # 1. дерево может ещё указывать на наш слот - тогда возвращаем
+        #    исходную запись, но только если она ещё актуальна для этой сборки
+        if ru and (ru['folder'], ru['off'], ru['size']) == (donor[2], donor[3], donor[4]):
+            ru_old = info['ru_entry']
+            path = vpk.archive_path(ru_old[2])
+            valid = False
+            if os.path.exists(path):
+                with open(path, 'rb') as f:
+                    f.seek(ru_old[3])
+                    blob_at = f.read(ru_old[4])
+                valid = (zlib.crc32(blob_at) & 0xFFFFFFFF) == ru_old[0]
+            if valid:
+                vpk.set_entry_at(ru['rec'], ru_old[0], ru_old[1], ru_old[2], ru_old[3], ru_old[4])
+                fixed.append(set_name)
+        # 2. в архиве по нашему слоту может лежать наш старый перевод -
+        #    тогда возвращаем оригинальные байты
+        original = blob[info['blob_off']:info['blob_off'] + info['blob_len']]
+        path = vpk.archive_path(donor[2])
+        if not original or not os.path.exists(path):
+            continue
+        with open(path, 'rb') as f:
+            f.seek(donor[3])
+            current = f.read(len(original))
+        if current == original:
+            continue                       # там уже оригинал
+        if b'"russian"' not in current[:400]:
+            continue                       # там файл Valve, его не трогаем
+        vpk.write(donor[2], donor[3], original)
+        ranges.append((donor[2], donor[3], len(original)))
+    return ranges, fixed
+
+
 def install(dota_dir, check_only=False):
     vpk = Vpk(dota_dir)
     loc = parse_localization_dir(vpk)
@@ -716,6 +674,15 @@ def install(dota_dir, check_only=False):
     if check_only:
         say('Режим проверки - файлы не изменялись.')
         return
+
+    # после обновления игры в неперекачанных архивах остаётся наш прошлый
+    # перевод, а дерево может ещё указывать на наш слот - чиним и то и другое
+    healed, fixed_sets = restore_stale_donors(vpk, loc)
+    if healed or fixed_sets:
+        say('Восстановлено после обновления игры: файлов %d, наборов %d'
+            % (len(healed), len(fixed_sets)))
+        loc = parse_localization_dir(vpk)
+        items = plan(vpk, loc, translations, english)
 
     broken = check_tree(vpk, loc)
     if broken:
@@ -742,19 +709,6 @@ def install(dota_dir, check_only=False):
                 % ', '.join(lost))
             say('нет - uninstall.bat их не вернёт. Полный откат возможен только через')
             say('проверку целостности файлов в Steam.')
-
-    if os.path.isdir(BACKUP_DIR):
-        manifest_path = os.path.join(BACKUP_DIR, 'manifest.json')
-        old_manifest = None
-        if os.path.isfile(manifest_path):
-            with open(manifest_path, encoding='utf-8') as f:
-                old_manifest = json.load(f)
-        if old_manifest and backup_matches(loc, old_manifest):
-            say('Найдена предыдущая установка - сначала возвращаю исходные файлы.')
-            uninstall(dota_dir, quiet=True)
-        else:
-            say('Найдена резервная копия от старой версии игры - она не подходит, удаляю.')
-            shutil.rmtree(BACKUP_DIR, ignore_errors=True)
 
     vpk = Vpk(dota_dir)
     loc = parse_localization_dir(vpk)
@@ -787,6 +741,8 @@ def install(dota_dir, check_only=False):
 
     changed = {}
     for folder, off, ln in written:
+        changed.setdefault(folder, []).append((off, ln))
+    for folder, off, ln in healed:
         changed.setdefault(folder, []).append((off, ln))
     # remember the original hashes of the chunks we are about to change, so the
     # uninstall can put them back and then prove the archives are original
@@ -890,16 +846,6 @@ def verify(dota_dir):
 
 
 def uninstall(dota_dir, quiet=False):
-    # наш каталог и правка gameinfo.gi
-    restored = restore_gameinfo(dota_dir)
-    override = override_dir(dota_dir)
-    if os.path.isdir(override):
-        shutil.rmtree(override, ignore_errors=True)
-    if not quiet:
-        if restored:
-            say('gameinfo.gi восстановлен: %d' % restored)
-        if os.path.isdir(override):
-            say('каталог %s удалён' % override)
     manifest_path = os.path.join(BACKUP_DIR, 'manifest.json')
     blob_path = os.path.join(BACKUP_DIR, 'ranges.bin')
     if not os.path.isfile(manifest_path) or not os.path.isfile(blob_path):
@@ -1018,20 +964,8 @@ def main():
         write_log()
         sys.exit(1)
 
-    method = 'path'
-    if '--method' in args:
-        method = args[args.index('--method') + 1].lower()
-    if method not in ('path', 'vpk', 'both'):
-        fail('неизвестный метод: %s (доступны path, vpk, both)' % method)
-
     try:
-        if method in ('path', 'both'):
-            say('Метод: отдельный каталог + gameinfo.gi')
-            install_path_method(dota_dir)
-            say()
-        if method in ('vpk', 'both'):
-            say('Метод: правка архивов игры')
-            install(dota_dir, check_only='--check' in args)
+        install(dota_dir, check_only='--check' in args)
     except PermissionError:
         fail('нет доступа к файлам игры - закройте Dota 2 и Steam, затем повторите')
     write_log()
