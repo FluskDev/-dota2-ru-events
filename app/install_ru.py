@@ -211,6 +211,19 @@ class Vpk:
             out.append({'i': i, 'archive': a, 'type': h, 'off': off, 'len': ln})
         return out
 
+    def fraction_at(self, index):
+        a, h, off, ln = struct.unpack_from('<HHII', self.section, index * FRACTION)
+        return {'i': index, 'archive': a, 'type': h, 'off': off, 'len': ln}
+
+    def chunk_digest(self, fr, path):
+        with open(path, 'rb') as f:
+            f.seek(fr['off'])
+            blob = f.read(fr['len'])
+        if fr['type'] == MD5:
+            return hashlib.md5(blob).digest()[:16]
+        import blake3
+        return blake3.blake3(blob).digest()[:16]
+
     def refresh_chunks(self, archive, ranges):
         """Пересчитать хеши чанков архива, пересекающихся с изменёнными диапазонами."""
         changed = 0
@@ -298,6 +311,25 @@ def token_map(text):
         m = TOKEN_RE.match(line)
         if m and m.group('key') not in ('lang', 'Language', 'Tokens'):
             out.setdefault(m.group('key'), m.group('value'))
+    return out
+
+
+def entry_map(text):
+    """{ключ: значение} - значения могут идти несколько строк, как в игре."""
+    parts = text.split('\n')
+    out = {}
+    for key, start, end in find_entries(parts):
+        line = parts[start].rstrip('\r')
+        match = KEY_LINE.match(line)
+        if not match:
+            continue
+        rest = match.group(2)
+        stripped = rest.lstrip()
+        if not stripped.startswith('"'):
+            continue
+        offset = match.start(2) + (len(rest) - len(stripped))
+        value, _end = scan_value(parts, start, offset + 1)
+        out[key] = value.replace('\r\n', '\n')
     return out
 
 
@@ -481,12 +513,39 @@ def load_payload():
     return translations, english
 
 
-def plan(vpk, loc, translations, english):
+def read_manifest():
+    path = os.path.join(BACKUP_DIR, 'manifest.json')
+    if not os.path.isfile(path):
+        return {}
+    try:
+        with open(path, encoding='utf-8') as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {}
+
+
+def valve_values(vpk, manifest, set_name):
+    """Переводы Valve для набора: её собственный русский набор (из манифеста)."""
+    info = (manifest or {}).get('sets', {}).get(set_name)
+    if not info:
+        return {}
+    ru_old = info['ru_entry']
+    try:
+        blob = vpk.read(ru_old[2], ru_old[3], ru_old[4])
+    except OSError:
+        return {}
+    if (zlib.crc32(blob) & 0xFFFFFFFF) != ru_old[0]:
+        return {}
+    return token_map(blob.decode('utf-8-sig', 'replace'))
+
+
+def plan(vpk, loc, translations, english, manifest):
     """Что именно будет записано. Возвращает список решений по наборам."""
     plan_items = []
     for set_name in SETS:
         item = {'set': set_name, 'apply': {}, 'stale': [], 'valve': [], 'missing': [],
-                'donor': None, 'data': None, 'ru_entry': None, 'donor_entry': None}
+                'donor': None, 'data': None, 'ru_entry': None, 'donor_entry': None,
+                'installed': False}
         if set_name not in loc or 'russian' not in loc[set_name]:
             item['error'] = 'в архиве нет русского набора'
             plan_items.append(item)
@@ -497,19 +556,18 @@ def plan(vpk, loc, translations, english):
             continue
         ru_entry = loc[set_name]['russian']
         en_entry = loc[set_name]['english']
-        # a russian entry that shares its slot with another locale has already
-        # been redirected by an earlier install
+        # русский набор, делящий слот с другим языком, - это наша прошлая
+        # установка: перевод лежит в слоте донора
         shared = [lang for lang, e in loc[set_name].items()
                   if lang != 'russian' and e['folder'] == ru_entry['folder']
                   and e['off'] == ru_entry['off']]
-        if shared:
-            item['error'] = REDIRECTED
-            plan_items.append(item)
-            continue
-        ru_text = vpk.read(ru_entry['folder'], ru_entry['off'], ru_entry['size']).decode('utf-8-sig', 'replace')
         en_text = vpk.read(en_entry['folder'], en_entry['off'], en_entry['size']).decode('utf-8-sig', 'replace')
         en_now = token_map(en_text)
+        ru_text = vpk.read(ru_entry['folder'], ru_entry['off'], ru_entry['size']).decode('utf-8-sig', 'replace')
         ru_now = token_map(ru_text)
+        ru_entries = entry_map(ru_text)
+        # что Valve переводила сама: её оригинальный русский набор
+        valve_now = valve_values(vpk, manifest, set_name) if shared else ru_now
         snapshot = english.get(set_name, {})
         for key, value in translations.get(set_name, {}).items():
             if key not in en_now:
@@ -518,24 +576,41 @@ def plan(vpk, loc, translations, english):
             if key in snapshot and snapshot[key] != en_now[key]:
                 item['stale'].append(key)
                 continue
-            current = ru_now.get(key)
+            current = valve_now.get(key)
             if current is not None and current != en_now[key]:
                 item['valve'].append(key)
                 continue
             item['apply'][key] = value
+        item['ru_entry'] = ru_entry
+        if shared:
+            # перевод уже стоит в этом слоте - обновляем его на месте
+            item['donor'] = shared[0]
+            item['donor_entry'] = loc[set_name][shared[0]]
+            if not valve_now:
+                # оригинал Valve недоступен - непонятно, где её перевод, а
+                # где наш, поэтому содержимое слота не трогаем
+                item['installed'] = True
+                plan_items.append(item)
+                continue
+            if all(ru_entries.get(k) == escape_value(v) for k, v in item['apply'].items()):
+                item['installed'] = True
+                plan_items.append(item)
+                continue
         merged = merge_file(ru_text, item['apply'])
         data = merged.encode('utf-8')
         if not data.startswith(b'\xef\xbb\xbf'):
             data = b'\xef\xbb\xbf' + data
         item['data'] = data
-        item['ru_entry'] = ru_entry
-        # донор: слот другого языка, минимальный из подходящих по размеру
-        donors = [(lang, e) for lang, e in loc[set_name].items()
-                  if lang not in ('russian', 'english') and e['size'] >= len(data)]
-        donors.sort(key=lambda t: t[1]['size'])
-        if donors:
-            item['donor'], item['donor_entry'] = donors[0]
-        else:
+        if not shared:
+            # донор: слот другого языка, минимальный из подходящих по размеру
+            donors = [(lang, e) for lang, e in loc[set_name].items()
+                      if lang not in ('russian', 'english') and e['size'] >= len(data)]
+            donors.sort(key=lambda t: t[1]['size'])
+            if donors:
+                item['donor'], item['donor_entry'] = donors[0]
+            else:
+                item['error'] = 'нет слота нужного размера (%d байт)' % len(data)
+        elif item['donor_entry']['size'] < len(data):
             item['error'] = 'нет слота нужного размера (%d байт)' % len(data)
         plan_items.append(item)
     return plan_items
@@ -556,7 +631,9 @@ def backup_matches(loc, manifest):
         now = loc.get(set_name, {}).get('russian')
         if now is None:
             return False
-        if (now['folder'], now['off'], now['size']) != (donor[2], donor[3], donor[4]):
+        # размер в дереве - это размер нашего файла, а не файла Valve,
+        # поэтому сверяем только архив и смещение
+        if (now['folder'], now['off']) != (donor[2], donor[3]):
             return False
         other = loc.get(set_name, {}).get(info['donor_lang'])
         if other is None or (other['folder'], other['off'], other['size']) != \
@@ -607,7 +684,7 @@ def restore_stale_donors(vpk, loc):
     manifest_path = os.path.join(BACKUP_DIR, 'manifest.json')
     blob_path = os.path.join(BACKUP_DIR, 'ranges.bin')
     if not (os.path.isfile(manifest_path) and os.path.isfile(blob_path)):
-        return []
+        return [], []
     with open(manifest_path, encoding='utf-8') as f:
         manifest = json.load(f)
     with open(blob_path, 'rb') as f:
@@ -618,9 +695,19 @@ def restore_stale_donors(vpk, loc):
     for set_name, info in manifest.get('sets', {}).items():
         donor = info['donor_entry']
         ru = loc.get(set_name, {}).get('russian')
-        # 1. дерево может ещё указывать на наш слот - тогда возвращаем
-        #    исходную запись, но только если она ещё актуальна для этой сборки
-        if ru and (ru['folder'], ru['off'], ru['size']) == (donor[2], donor[3], donor[4]):
+        # 1. дерево может ещё указывать на наш слот
+        if ru and (ru['folder'], ru['off']) == (donor[2], donor[3]):
+            healthy = False
+            try:
+                current = vpk.read(ru['folder'], ru['off'], ru['size'])
+                healthy = (zlib.crc32(current) & 0xFFFFFFFF) == ru['crc']
+            except OSError:
+                healthy = False
+            if healthy:
+                # перевод на месте и цел - ничего не трогаем
+                continue
+            # слот перестал быть нашим (Steam перекачал архив) - возвращаем
+            # запись Valve, но только если она ещё актуальна для этой сборки
             ru_old = info['ru_entry']
             path = vpk.archive_path(ru_old[2])
             valid = False
@@ -632,6 +719,7 @@ def restore_stale_donors(vpk, loc):
             if valid:
                 vpk.set_entry_at(ru['rec'], ru_old[0], ru_old[1], ru_old[2], ru_old[3], ru_old[4])
                 fixed.append(set_name)
+                continue
         # 2. в архиве по нашему слоту может лежать наш старый перевод -
         #    тогда возвращаем оригинальные байты
         original = blob[info['blob_off']:info['blob_off'] + info['blob_len']]
@@ -654,7 +742,8 @@ def install(dota_dir, check_only=False):
     vpk = Vpk(dota_dir)
     loc = parse_localization_dir(vpk)
     translations, english = load_payload()
-    items = plan(vpk, loc, translations, english)
+    old_manifest = read_manifest()
+    items = plan(vpk, loc, translations, english, old_manifest)
 
     say('Игра: %s' % dota_dir)
     say('Наборов локализации в архиве: %d' % len(loc))
@@ -665,8 +754,9 @@ def install(dota_dir, check_only=False):
         if it.get('error'):
             say('%-24s %s' % (it['set'], it['error']))
             continue
-        say('%-24s %9d %9d %9d %9d' % (it['set'], len(it['apply']), len(it['stale']),
-                                        len(it['valve']), len(it['missing'])))
+        say('%-24s %9d %9d %9d %9d%s' % (it['set'], len(it['apply']), len(it['stale']),
+                                         len(it['valve']), len(it['missing']),
+                                         '  (уже стоит)' if it.get('installed') else ''))
         total_apply += len(it['apply'])
     say()
     say('Будет применено переводов: %d' % total_apply)
@@ -681,8 +771,9 @@ def install(dota_dir, check_only=False):
     if healed or fixed_sets:
         say('Восстановлено после обновления игры: файлов %d, наборов %d'
             % (len(healed), len(fixed_sets)))
+        # дерево поправлено в памяти - план строим по нему же
         loc = parse_localization_dir(vpk)
-        items = plan(vpk, loc, translations, english)
+        items = plan(vpk, loc, translations, english, old_manifest)
 
     broken = check_tree(vpk, loc)
     if broken:
@@ -695,32 +786,38 @@ def install(dota_dir, check_only=False):
         write_log()
         return
 
-    redirected = [it['set'] for it in items if it.get('error') == REDIRECTED]
-    if redirected:
-        manifest_path = os.path.join(BACKUP_DIR, 'manifest.json')
-        covered = set()
-        if os.path.isfile(manifest_path):
-            with open(manifest_path, encoding='utf-8') as f:
-                covered = set(json.load(f).get('sets', {}))
-        lost = [s for s in redirected if s not in covered]
-        if lost:
-            say()
-            say('ВНИМАНИЕ: наборы %s уже перенаправлены, но резервной копии для них'
-                % ', '.join(lost))
-            say('нет - uninstall.bat их не вернёт. Полный откат возможен только через')
-            say('проверку целостности файлов в Steam.')
-
-    vpk = Vpk(dota_dir)
-    loc = parse_localization_dir(vpk)
-    items = plan(vpk, loc, translations, english)
+    to_write = [it for it in items if not it.get('error') and not it.get('installed')]
+    installed = [it['set'] for it in items if it.get('installed')]
+    if installed:
+        say()
+        say('Уже стоит с нашим переводом: %s' % ', '.join(installed))
+    if not to_write:
+        say()
+        say('Перевод уже установлен, всё в порядке. Переустанавливать не нужно.')
+        write_log()
+        return
 
     manifest = {'version': 1, 'when': time.strftime('%Y-%m-%d %H:%M:%S'), 'sets': {}}
     ranges_blob = bytearray()
     written = []
-    for it in items:
-        if it.get('error'):
-            say('пропущен %-24s %s' % (it['set'], it['error']))
+    # наборы, которые мы не трогаем, переносим в новый манифест вместе с их
+    # кусками оригинала, иначе откат их не восстановит
+    old_blob = b''
+    old_blob_path = os.path.join(BACKUP_DIR, 'ranges.bin')
+    if os.path.isfile(old_blob_path):
+        with open(old_blob_path, 'rb') as f:
+            old_blob = f.read()
+    for set_name, info in (old_manifest.get('sets') or {}).items():
+        if any(it['set'] == set_name for it in to_write):
             continue
+        chunk = old_blob[info['blob_off']:info['blob_off'] + info['blob_len']]
+        if not chunk:
+            continue
+        ranges_blob += chunk
+        info = dict(info)
+        info['blob_off'] = len(ranges_blob) - len(chunk)
+        manifest['sets'][set_name] = info
+    for it in to_write:
         donor = it['donor_entry']
         data = it['data']
         original = vpk.read(donor['folder'], donor['off'], len(data))
@@ -883,15 +980,20 @@ def uninstall(dota_dir, quiet=False):
     # archives really hold the original bytes
     vpk.data[28:28 + vpk.tree_size] = vpk.tree
     vpk.data[28 + vpk.tree_size:vpk.arc_end] = vpk.section
-    for _folder, index, digest in manifest.get('chunks', []):
-        vpk.section[index * FRACTION + 12:index * FRACTION + 28] = bytes.fromhex(digest)
-    vpk.data[28 + vpk.tree_size:vpk.arc_end] = vpk.section
-    saved = manifest.get('checksums')
-    if saved:
-        for k, digest in enumerate(saved):
-            vpk.data[vpk.arc_end + k * 16:vpk.arc_end + k * 16 + 16] = bytes.fromhex(digest)
-    else:
-        vpk.refresh_checksums()
+    # хеши мегабайтных чанков пересчитываем по самим архивам: файлы Valve
+    # сейчас на месте, значит и хеши должны получиться исходными
+    for folder, index, digest in manifest.get('chunks', []):
+        try:
+            fr = vpk.fraction_at(index)
+        except struct.error:
+            continue
+        if fr['archive'] != folder:
+            continue
+        path = vpk.archive_path(folder)
+        if not os.path.exists(path):
+            continue
+        vpk.section[index * FRACTION + 12:index * FRACTION + 28] = vpk.chunk_digest(fr, path)
+    vpk.refresh_checksums()
     vpk.save()
     addon_backup = os.path.join(BACKUP_DIR, 'addon_russian.txt')
     if os.path.exists(addon_backup):
@@ -903,19 +1005,14 @@ def uninstall(dota_dir, quiet=False):
         ok = vpk.check_checksums()
         bad = 0
         for folder, index, digest in manifest.get('chunks', []):
-            fr = None
-            for item in vpk.fractions():
-                if item['i'] == index:
-                    fr = item
-                    break
-            if fr is None:
+            try:
+                fr = vpk.fraction_at(index)
+            except struct.error:
                 continue
-            with open(vpk.archive_path(folder), 'rb') as f:
-                f.seek(fr['off'])
-                chunk = f.read(fr['len'])
-            got = (hashlib.md5(chunk).digest() if fr['type'] == MD5
-                   else __import__('blake3').blake3(chunk).digest())[:16]
-            if got.hex() != digest:
+            path = vpk.archive_path(folder)
+            if fr['archive'] != folder or not os.path.exists(path):
+                continue
+            if vpk.chunk_digest(fr, path).hex() != digest:
                 bad += 1
         say('Контрольные суммы архива: %s' % ('OK' if ok else 'НЕ СОШЛИСЬ'))
         if bad:
