@@ -50,6 +50,13 @@ SETS = ['dark_carnival_game_mode', 'richpresence', 'dota', 'items',
 
 REDIRECTED = 'русский набор уже перенаправлен - сначала uninstall'
 
+# Каталог с нашими файлами локализации. Он лежит рядом с папками игры, но
+# Steam о нём не знает, поэтому обновления его не трогают. Чтобы клиент взял
+# файлы оттуда, а не из pak01.vpk, каталог добавляется первым в список путей
+# поиска в gameinfo.gi (у каждого языкового слоя игры свой gameinfo.gi).
+OVERRIDE_DIR_NAME = 'dota_ru'
+GAMEINFO_FILES = ('dota', 'dota_russian', 'dota_koreana', 'dota_schinese', 'dota_lv')
+
 FRACTION = 28          # размер записи в секции хешей чанков
 MD5, BLAKE3 = 0, 1
 TOKEN_RE = re.compile(
@@ -473,6 +480,105 @@ def merge_file(text, values):
 
 # ---------------------------------------------------------------- установка
 
+def game_root(dota_dir):
+    """Корень игры - папка, где лежат dota/, core/ и dota_addons/."""
+    return os.path.dirname(dota_dir)
+
+
+def override_dir(dota_dir):
+    return os.path.join(game_root(dota_dir), OVERRIDE_DIR_NAME)
+
+
+def gameinfo_path(dota_dir, layer):
+    return os.path.join(game_root(dota_dir), layer, 'gameinfo.gi')
+
+
+def write_override_files(dota_dir, files):
+    """Разложить файлы локализации в наш каталог (Steam его не трогает)."""
+    base = override_dir(dota_dir)
+    for rel, data in files.items():
+        path = os.path.join(base, rel.replace('/', os.sep))
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, 'wb') as f:
+            f.write(data)
+    return base
+
+
+def patch_gameinfo(dota_dir):
+    """Поставить наш каталог первым путём поиска во всех gameinfo.gi игры.
+
+    У каждого языкового слоя (dota, dota_russian, ...) свой gameinfo.gi, и
+    клиент берёт тот, что соответствует текущему языку. Поэтому правим все.
+    """
+    changed = []
+    for layer in GAMEINFO_FILES:
+        path = gameinfo_path(dota_dir, layer)
+        if not os.path.isfile(path):
+            continue
+        with open(path, encoding='utf-8', errors='replace', newline='') as f:
+            text = f.read()
+        # путь должен совпасть целиком: 'dota_ru' встречается и в 'dota_russian'
+        if re.search(r'(?m)^[ \t]*Game[ \t]+%s[ \t]*$' % re.escape(OVERRIDE_DIR_NAME), text):
+            continue
+        bak = os.path.join(BACKUP_DIR, 'gameinfo', layer + '.gameinfo.gi')
+        os.makedirs(os.path.dirname(bak), exist_ok=True)
+        if not os.path.exists(bak):
+            shutil.copy2(path, bak)
+        i = text.find('SearchPaths')
+        if i < 0:
+            continue
+        j = text.find('{', i)
+        if j < 0:
+            continue
+        if '\r\n' in text:
+            entry = '\r\n\t\t\tGame\t\t\t\t%s\r\n' % OVERRIDE_DIR_NAME
+        else:
+            entry = '\n\t\t\tGame\t\t\t\t%s\n' % OVERRIDE_DIR_NAME
+        text = text[:j + 1] + entry + text[j + 1:]
+        with open(path, 'w', encoding='utf-8', errors='replace', newline='') as f:
+            f.write(text)
+        changed.append(layer)
+    return changed
+
+
+def restore_gameinfo(dota_dir):
+    """Вернуть исходные gameinfo.gi."""
+    bak_dir = os.path.join(BACKUP_DIR, 'gameinfo')
+    if not os.path.isdir(bak_dir):
+        return 0
+    restored = 0
+    for name in os.listdir(bak_dir):
+        layer = name[:-len('.gameinfo.gi')] if name.endswith('.gameinfo.gi') else name
+        path = gameinfo_path(dota_dir, layer)
+        if os.path.exists(path):
+            shutil.copy2(os.path.join(bak_dir, name), path)
+            restored += 1
+    shutil.rmtree(bak_dir, ignore_errors=True)
+    return restored
+
+
+def install_path_method(dota_dir):
+    """Положить переводы в отдельный каталог и подключить его через gameinfo.gi.
+
+    Архивы игры при этом не трогаются, поэтому обновления Steam не могут
+    сломать установку.
+    """
+    vpk = Vpk(dota_dir)
+    loc = parse_localization_dir(vpk)
+    translations, english = load_payload()
+    items = plan(vpk, loc, translations, english)
+    files = {}
+    for it in items:
+        if it.get('error'):
+            say('  пропущен %-24s %s' % (it['set'], it['error']))
+            continue
+        files['resource/localization/%s_russian.txt' % it['set']] = it['data']
+    base = write_override_files(dota_dir, files)
+    changed = patch_gameinfo(dota_dir)
+    say('файлов записано в %s: %d' % (base, len(files)))
+    say('gameinfo.gi обновлён: %s' % (', '.join(changed) if changed else 'ничего'))
+
+
 def load_payload():
     with open(os.path.join(APP_DIR, 'translations.json'), encoding='utf-8') as f:
         translations = json.load(f)
@@ -784,6 +890,16 @@ def verify(dota_dir):
 
 
 def uninstall(dota_dir, quiet=False):
+    # наш каталог и правка gameinfo.gi
+    restored = restore_gameinfo(dota_dir)
+    override = override_dir(dota_dir)
+    if os.path.isdir(override):
+        shutil.rmtree(override, ignore_errors=True)
+    if not quiet:
+        if restored:
+            say('gameinfo.gi восстановлен: %d' % restored)
+        if os.path.isdir(override):
+            say('каталог %s удалён' % override)
     manifest_path = os.path.join(BACKUP_DIR, 'manifest.json')
     blob_path = os.path.join(BACKUP_DIR, 'ranges.bin')
     if not os.path.isfile(manifest_path) or not os.path.isfile(blob_path):
@@ -901,8 +1017,21 @@ def main():
         say('Игра сейчас запущена. Закройте Dota 2 и запустите установку ещё раз.')
         write_log()
         sys.exit(1)
+
+    method = 'path'
+    if '--method' in args:
+        method = args[args.index('--method') + 1].lower()
+    if method not in ('path', 'vpk', 'both'):
+        fail('неизвестный метод: %s (доступны path, vpk, both)' % method)
+
     try:
-        install(dota_dir, check_only='--check' in args)
+        if method in ('path', 'both'):
+            say('Метод: отдельный каталог + gameinfo.gi')
+            install_path_method(dota_dir)
+            say()
+        if method in ('vpk', 'both'):
+            say('Метод: правка архивов игры')
+            install(dota_dir, check_only='--check' in args)
     except PermissionError:
         fail('нет доступа к файлам игры - закройте Dota 2 и Steam, затем повторите')
     write_log()
