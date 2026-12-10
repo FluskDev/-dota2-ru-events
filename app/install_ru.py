@@ -156,6 +156,9 @@ def find_game():
 
 
 def game_is_running():
+    # песочница тестов работает с копией архивов, запущенная игра её не касается
+    if os.environ.get('DOTA2_RU_IGNORE_RUNNING'):
+        return False
     try:
         out = subprocess.run(['tasklist', '/FI', 'IMAGENAME eq dota2.exe'],
                              capture_output=True, text=True, timeout=20).stdout
@@ -539,13 +542,14 @@ def valve_values(vpk, manifest, set_name):
     return token_map(blob.decode('utf-8-sig', 'replace'))
 
 
-def plan(vpk, loc, translations, english, manifest):
+def plan(vpk, loc, translations, english, manifest, addon_en=None):
     """Что именно будет записано. Возвращает список решений по наборам."""
+    addon_en = addon_en or {}
     plan_items = []
     for set_name in SETS:
         item = {'set': set_name, 'apply': {}, 'stale': [], 'valve': [], 'missing': [],
-                'donor': None, 'data': None, 'ru_entry': None, 'donor_entry': None,
-                'installed': False}
+                'addon': [], 'donor': None, 'data': None, 'ru_entry': None,
+                'donor_entry': None, 'installed': False}
         if set_name not in loc or 'russian' not in loc[set_name]:
             item['error'] = 'в архиве нет русского набора'
             plan_items.append(item)
@@ -571,7 +575,12 @@ def plan(vpk, loc, translations, english, manifest):
         snapshot = english.get(set_name, {})
         for key, value in translations.get(set_name, {}).items():
             if key not in en_now:
-                item['missing'].append(key)
+                # Valve переносила строки ивента в файл аддона - там они уже
+                # переведены самой Valve, нам они больше не нужны
+                if key in addon_en:
+                    item['addon'].append(key)
+                else:
+                    item['missing'].append(key)
                 continue
             if key in snapshot and snapshot[key] != en_now[key]:
                 item['stale'].append(key)
@@ -743,20 +752,23 @@ def install(dota_dir, check_only=False):
     loc = parse_localization_dir(vpk)
     translations, english = load_payload()
     old_manifest = read_manifest()
-    items = plan(vpk, loc, translations, english, old_manifest)
+    addon_en = addon_tokens(dota_dir)
+    items = plan(vpk, loc, translations, english, old_manifest, addon_en)
 
     say('Игра: %s' % dota_dir)
     say('Наборов локализации в архиве: %d' % len(loc))
     say()
-    say('%-24s %9s %9s %9s %9s' % ('набор', 'переводов', 'устарело', 'есть у Valve', 'нет ключа'))
+    say('%-24s %9s %9s %9s %9s %9s' % ('набор', 'переводов', 'устарело', 'есть у Valve',
+                                      'в аддоне', 'нет ключа'))
     total_apply = 0
     for it in items:
         if it.get('error'):
             say('%-24s %s' % (it['set'], it['error']))
             continue
-        say('%-24s %9d %9d %9d %9d%s' % (it['set'], len(it['apply']), len(it['stale']),
-                                         len(it['valve']), len(it['missing']),
-                                         '  (уже стоит)' if it.get('installed') else ''))
+        say('%-24s %9d %9d %9d %9d %9d%s' % (it['set'], len(it['apply']), len(it['stale']),
+                                              len(it['valve']), len(it['addon']),
+                                              len(it['missing']),
+                                              '  (уже стоит)' if it.get('installed') else ''))
         total_apply += len(it['apply'])
     say()
     say('Будет применено переводов: %d' % total_apply)
@@ -794,6 +806,7 @@ def install(dota_dir, check_only=False):
     if not to_write:
         say()
         say('Перевод уже установлен, всё в порядке. Переустанавливать не нужно.')
+        record_addon(patch_addon_name(dota_dir))
         write_log()
         return
 
@@ -861,20 +874,39 @@ def install(dota_dir, check_only=False):
     vpk.refresh_checksums()
     vpk.save()
 
+    addon = patch_addon_name(dota_dir)
+    if addon:
+        manifest['addon'] = addon
+    elif old_manifest.get('addon'):
+        # файл аддона мы в этот раз не трогали - откат всё равно должен знать,
+        # какой это была наша версия файла
+        manifest['addon'] = old_manifest['addon']
+
     os.makedirs(BACKUP_DIR, exist_ok=True)
     with open(os.path.join(BACKUP_DIR, 'manifest.json'), 'w', encoding='utf-8') as f:
         json.dump(manifest, f, ensure_ascii=False, indent=1)
     with open(os.path.join(BACKUP_DIR, 'ranges.bin'), 'wb') as f:
         f.write(ranges_blob)
 
-    patch_addon_name(dota_dir)
-
     verify(dota_dir)
 
 
-def addon_file(dota_dir):
-    return os.path.join(dota_dir, '..', 'dota_addons', 'dark_carnival', 'resource',
-                        'addon_russian.txt')
+def addon_file(dota_dir, name='addon_russian.txt'):
+    return os.path.join(dota_dir, '..', 'dota_addons', 'dark_carnival', 'resource', name)
+
+
+def addon_tokens(dota_dir, name='addon_english.txt'):
+    """Ключи аддонного файла локализации (если он есть)."""
+    path = addon_file(dota_dir, name)
+    if not os.path.exists(path):
+        return {}
+    with open(path, encoding='utf-8-sig', errors='replace') as f:
+        return token_map(f.read())
+
+
+def sha256_file(path):
+    with open(path, 'rb') as f:
+        return hashlib.sha256(f.read()).hexdigest()
 
 
 def patch_addon_name(dota_dir):
@@ -882,26 +914,46 @@ def patch_addon_name(dota_dir):
 
     The addon ships one file per language and the russian one is empty, so the
     mode shows up as "Dark Carnival" in the game mode list.
+
+    Steam rewrites this file on every update, so the backup is taken from the
+    file we are about to change and the undo restores it only while the file
+    is still the one we wrote - otherwise Valve's own translation would be
+    replaced by an outdated copy.
     """
     path = addon_file(dota_dir)
     if not os.path.exists(path):
-        return
-    with open(path, encoding='utf-8-sig') as f:
-        text = f.read()
+        return None
+    with open(path, 'rb') as f:
+        original = f.read()
+    text = original.decode('utf-8-sig', 'replace')
     if '"addon_game_name"' in text:
-        return
-    backup = os.path.join(BACKUP_DIR, 'addon_russian.txt')
-    if not os.path.exists(backup):
-        shutil.copy2(path, backup)
+        return None
+    os.makedirs(BACKUP_DIR, exist_ok=True)
+    with open(os.path.join(BACKUP_DIR, 'addon_russian.txt'), 'wb') as f:
+        f.write(original)
     lines = text.split('\r\n') if '\r\n' in text else text.split('\n')
     newline = '\r\n' if '\r\n' in text else '\n'
     for index, line in enumerate(lines):
         if line.strip() == '{':
             lines.insert(index + 1, '\t\t"addon_game_name"\t\t\t\t\t\t\t\t"Балаган безумия"')
             break
+    patched = b'\xef\xbb\xbf' + newline.join(lines).encode('utf-8')
     with open(path, 'wb') as f:
-        f.write(b'\xef\xbb\xbf' + newline.join(lines).encode('utf-8'))
+        f.write(patched)
     say('добавлено название режима в addon_russian.txt')
+    return {'backup_sha256': hashlib.sha256(original).hexdigest(),
+            'patched_sha256': hashlib.sha256(patched).hexdigest()}
+
+
+def record_addon(addon):
+    """Запомнить в манифесте, что именно мы дописали в файл аддона."""
+    if not addon:
+        return
+    manifest = read_manifest()
+    manifest['addon'] = addon
+    os.makedirs(BACKUP_DIR, exist_ok=True)
+    with open(os.path.join(BACKUP_DIR, 'manifest.json'), 'w', encoding='utf-8') as f:
+        json.dump(manifest, f, ensure_ascii=False, indent=1)
 
 
 def verify(dota_dir):
@@ -995,9 +1047,22 @@ def uninstall(dota_dir, quiet=False):
         vpk.section[index * FRACTION + 12:index * FRACTION + 28] = vpk.chunk_digest(fr, path)
     vpk.refresh_checksums()
     vpk.save()
+    # файл аддона откатываем только если он всё ещё наш: Steam переписывает
+    # его при обновлении, и тогда возвращать надо его, а не Valve
+    addon = manifest.get('addon')
     addon_backup = os.path.join(BACKUP_DIR, 'addon_russian.txt')
-    if os.path.exists(addon_backup):
-        shutil.copy2(addon_backup, addon_file(dota_dir))
+    if addon and os.path.exists(addon_backup):
+        path = addon_file(dota_dir)
+        current = sha256_file(path) if os.path.exists(path) else None
+        if current == addon.get('patched_sha256'):
+            with open(addon_backup, 'rb') as f:
+                original = f.read()
+            with open(path, 'wb') as f:
+                f.write(original)
+            if not quiet:
+                say('восстановлен addon_russian.txt')
+        elif not quiet:
+            say('addon_russian.txt обновлён игрой - не трогаю')
     shutil.rmtree(BACKUP_DIR, ignore_errors=True)
     if not quiet:
         vpk = Vpk(dota_dir)

@@ -22,6 +22,9 @@ ROOT_FILES = ('install.bat', 'uninstall.bat', 'check.bat', 'README.txt')
 
 
 def fetch(url, path):
+    if os.path.exists(path) and os.path.getsize(path) > 0:
+        print('уже скачано: %s' % os.path.basename(path))
+        return
     print('скачиваю %s' % url)
     with urllib.request.urlopen(url, timeout=180) as response, open(path, 'wb') as out:
         shutil.copyfileobj(response, out)
@@ -39,9 +42,11 @@ def blake3_wheel_url():
 
 def main():
     sys.stdout.reconfigure(encoding='utf-8', errors='replace')
-    if os.path.isdir(BUILD):
-        shutil.rmtree(BUILD)
-    os.makedirs(os.path.join(PKG, 'app'))
+    # встроенный Python и колесо blake3 кэшируются в _build, чтобы сборка
+    # не требовала интернет каждый раз
+    if os.path.isdir(PKG):
+        shutil.rmtree(PKG)
+    os.makedirs(os.path.join(PKG, 'app'), exist_ok=True)
 
     for name in APP_FILES:
         shutil.copy2(os.path.join(ROOT, 'app', name), os.path.join(PKG, 'app', name))
