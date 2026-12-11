@@ -271,8 +271,10 @@ def check_uninstall():
 
 def main():
     failures = []
-    for scenario, simulate in (('архивы остались с переводом, дерево новое', simulate_update),
-                                ('архивы перекачаны Valve, дерево старое', simulate_archives_restored)):
+    scenarios = (('архивы остались с переводом, дерево новое', simulate_update, ()),
+                 ('архивы перекачаны Valve, дерево старое', simulate_archives_restored, ()),
+                 ('автовосстановление после обновления', simulate_update, ('--auto',)))
+    for scenario, simulate, extra in scenarios:
         print()
         print('=' * 70)
         print('СЦЕНАРИЙ: %s' % scenario)
@@ -284,7 +286,7 @@ def main():
         simulate()
 
         step('3. Запускаю установщик (как install.bat у пользователя)')
-        proc = run_installer()
+        proc = run_installer(extra)
 
         step('4. Проверяю целостность архивов')
         integrity = check_archives()

@@ -57,10 +57,14 @@ TOKEN_RE = re.compile(
     r'"(?P<value>(?:[^"\\]|\\.)*)"(?P<tail>.*)$')
 
 LOG = []
+QUIET = False
+TASK_NAME = 'Dota2 RU Patch'
+ENGINE_DIR = os.path.join(_state_dir(), 'engine')
 
 
 def say(text=''):
-    print(text)
+    if not QUIET:
+        print(text)
     LOG.append(text)
 
 
@@ -536,10 +540,38 @@ def valve_values(vpk, manifest, set_name):
     try:
         blob = vpk.read(ru_old[2], ru_old[3], ru_old[4])
     except OSError:
+        blob = None
+    if blob is not None and (zlib.crc32(blob) & 0xFFFFFFFF) == ru_old[0]:
+        return token_map(blob.decode('utf-8-sig', 'replace'))
+    return backup_values(manifest, set_name)
+
+
+def backup_values(manifest, set_name):
+    """Переводы Valve из резервной копии.
+
+    Если Valve не перевела набор, её русский файл совпадает с файлом другого
+    языка, и мы пишем свой перевод прямо в этот слот. Оригинал Valve после
+    этого остаётся только в резервной копии - без неё установщик не может
+    отличить её перевод от нашего и пропускает обновление набора целиком.
+    """
+    info = (manifest or {}).get('sets', {}).get(set_name)
+    if not info:
         return {}
-    if (zlib.crc32(blob) & 0xFFFFFFFF) != ru_old[0]:
+    ru_old = info['ru_entry']
+    donor = info['donor_entry']
+    if (donor[2], donor[3]) != (ru_old[2], ru_old[3]):
+        return {}          # в бэкапе лежит файл донора, а не русский набор
+    path = os.path.join(BACKUP_DIR, 'ranges.bin')
+    if not os.path.isfile(path):
         return {}
-    return token_map(blob.decode('utf-8-sig', 'replace'))
+    with open(path, 'rb') as f:
+        blob = f.read()
+    chunk = blob[info['blob_off']:info['blob_off'] + info['blob_len']][:ru_old[4]]
+    if len(chunk) != ru_old[4]:
+        return {}
+    if (zlib.crc32(chunk) & 0xFFFFFFFF) != ru_old[0]:
+        return {}
+    return token_map(chunk.decode('utf-8-sig', 'replace'))
 
 
 def plan(vpk, loc, translations, english, manifest, addon_en=None):
@@ -806,12 +838,15 @@ def install(dota_dir, check_only=False):
     if not to_write:
         say()
         say('Перевод уже установлен, всё в порядке. Переустанавливать не нужно.')
+        patch_addon_panorama(dota_dir)
         addon, _count = patch_addon(dota_dir, translations, english)
         record_addon(addon)
+        record_build_id(dota_dir)
         write_log()
         return
 
-    manifest = {'version': 1, 'when': time.strftime('%Y-%m-%d %H:%M:%S'), 'sets': {}}
+    manifest = {'version': 1, 'when': time.strftime('%Y-%m-%d %H:%M:%S'),
+                'buildid': current_build_id(dota_dir), 'sets': {}}
     ranges_blob = bytearray()
     written = []
     # наборы, которые мы не трогаем, переносим в новый манифест вместе с их
@@ -831,6 +866,15 @@ def install(dota_dir, check_only=False):
         info = dict(info)
         info['blob_off'] = len(ranges_blob) - len(chunk)
         manifest['sets'][set_name] = info
+    touched = [vpk.dir_path]
+    for it in to_write:
+        path = vpk.archive_path(it['donor_entry']['folder'])
+        if path not in touched:
+            touched.append(path)
+    touched.append(addon_file(dota_dir))
+    touched.append(addon_panorama_file(dota_dir))
+    times = collect_times(dota_dir, touched, old_manifest)
+
     for it in to_write:
         donor = it['donor_entry']
         data = it['data']
@@ -899,6 +943,15 @@ def install(dota_dir, check_only=False):
         json.dump(manifest, f, ensure_ascii=False, indent=1)
     with open(os.path.join(BACKUP_DIR, 'ranges.bin'), 'wb') as f:
         f.write(ranges_blob)
+
+    # panorama дописывает свой ключ в манифест сам - вызываем после записи
+    patch_addon_panorama(dota_dir)
+    # время файлов возвращаем в конце: до этого мы переписали и архивы, и
+    # файлы аддона
+    apply_times(dota_dir, times)
+    manifest['times'] = times
+    with open(os.path.join(BACKUP_DIR, 'manifest.json'), 'w', encoding='utf-8') as f:
+        json.dump(manifest, f, ensure_ascii=False, indent=1)
 
     verify(dota_dir, translations, english)
 
@@ -1001,8 +1054,10 @@ def patch_addon(dota_dir, translations, english):
             f.write(original)
         info = {'backup_sha256': hashlib.sha256(original).hexdigest()}
     info['patched_sha256'] = hashlib.sha256(data).hexdigest()
+    times = collect_times(dota_dir, [path], manifest)
     with open(path, 'wb') as f:
         f.write(data)
+    apply_times(dota_dir, times)
     if values:
         say('аддон: записано переводов - %d' % len(values))
     return info, len(values)
@@ -1017,6 +1072,78 @@ def record_addon(addon):
     os.makedirs(BACKUP_DIR, exist_ok=True)
     with open(os.path.join(BACKUP_DIR, 'manifest.json'), 'w', encoding='utf-8') as f:
         json.dump(manifest, f, ensure_ascii=False, indent=1)
+
+
+def record_build_id(dota_dir):
+    """Запомнить сборку игры, на которую наложен перевод."""
+    manifest = read_manifest()
+    if not manifest:
+        return
+    manifest['buildid'] = current_build_id(dota_dir)
+    os.makedirs(BACKUP_DIR, exist_ok=True)
+    with open(os.path.join(BACKUP_DIR, 'manifest.json'), 'w', encoding='utf-8') as f:
+        json.dump(manifest, f, ensure_ascii=False, indent=1)
+
+
+def addon_panorama_file(dota_dir):
+    """Файл Panorama с названием режима.
+
+    Valve его не поставляет, а без него в меню ивента английское название.
+    Файл лежит в папке аддона, которую Steam переписывает при обновлении,
+    поэтому его надо возвращать - манифест хранит хеш нашей версии.
+    """
+    return os.path.join(dota_dir, '..', 'dota_addons', 'dark_carnival',
+                        'panorama', 'localization', 'addon_russian.txt')
+
+
+PANORAMA_TEMPLATE = (
+    '"lang"\n'
+    '{\n'
+    '\t"Language"\t\t"russian"\n'
+    '\t"Tokens"\n'
+    '\t{\n'
+    '\t\t"addon_game_name"\t\t\t\t\t\t\t\t"Балаган безумия"\n'
+    '\t}\n'
+    '}\n')
+
+
+def patch_addon_panorama(dota_dir):
+    """Вернуть название режима в меню ивента."""
+    path = addon_panorama_file(dota_dir)
+    if os.path.exists(path):
+        with open(path, 'rb') as f:
+            original = f.read()
+        text = original.decode('utf-8-sig', 'replace')
+        merged = merge_file(text, {'addon_game_name': 'Балаган безумия'})
+    else:
+        original = None
+        merged = PANORAMA_TEMPLATE
+    data = merged.encode('utf-8')
+    if not data.startswith(b'\xef\xbb\xbf'):
+        data = b'\xef\xbb\xbf' + data
+
+    manifest = read_manifest()
+    info = manifest.get('panorama')
+    ours = info and info.get('patched_sha256') == hashlib.sha256(original).hexdigest() \
+        if original is not None else False
+    if not ours:
+        os.makedirs(BACKUP_DIR, exist_ok=True)
+        if original is not None:
+            with open(os.path.join(BACKUP_DIR, 'addon_panorama.txt'), 'wb') as f:
+                f.write(original)
+        info = {'backup_sha256': hashlib.sha256(original).hexdigest() if original else None}
+    info['patched_sha256'] = hashlib.sha256(data).hexdigest()
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    times = collect_times(dota_dir, [path], manifest)
+    with open(path, 'wb') as f:
+        f.write(data)
+    apply_times(dota_dir, times)
+    manifest['panorama'] = info
+    os.makedirs(BACKUP_DIR, exist_ok=True)
+    with open(os.path.join(BACKUP_DIR, 'manifest.json'), 'w', encoding='utf-8') as f:
+        json.dump(manifest, f, ensure_ascii=False, indent=1)
+    return info
+
 
 
 def verify(dota_dir, translations=None, english=None):
@@ -1093,6 +1220,12 @@ def uninstall(dota_dir, quiet=False):
         shutil.rmtree(BACKUP_DIR, ignore_errors=True)
         return
     written = []
+    touched = [vpk.dir_path]
+    for info in manifest['sets'].values():
+        path = vpk.archive_path(info['donor_entry'][2])
+        if path not in touched:
+            touched.append(path)
+    times = collect_times(dota_dir, touched, manifest)
     for set_name, info in manifest['sets'].items():
         donor = info['donor_entry']
         data = blob[info['blob_off']:info['blob_off'] + info['blob_len']]
@@ -1124,6 +1257,7 @@ def uninstall(dota_dir, quiet=False):
         vpk.section[index * FRACTION + 12:index * FRACTION + 28] = vpk.chunk_digest(fr, path)
     vpk.refresh_checksums()
     vpk.save()
+    apply_times(dota_dir, times)
     # файл аддона откатываем только если он всё ещё наш: Steam переписывает
     # его при обновлении, и тогда возвращать надо его, а не Valve
     addon = manifest.get('addon')
@@ -1134,8 +1268,10 @@ def uninstall(dota_dir, quiet=False):
         if current == addon.get('patched_sha256'):
             with open(addon_backup, 'rb') as f:
                 original = f.read()
+            addon_times = collect_times(dota_dir, [path], manifest)
             with open(path, 'wb') as f:
                 f.write(original)
+            apply_times(dota_dir, addon_times)
             if not quiet:
                 say('восстановлен addon_russian.txt')
         elif not quiet:
@@ -1165,9 +1301,248 @@ def uninstall(dota_dir, quiet=False):
             say('Исходные файлы возвращены и проверены.')
 
 
+def steam_dir_of(dota_dir):
+    """Папка steamapps, где лежат манифесты установленных игр."""
+    # .../steamapps/common/<игра>/game/dota -> .../steamapps
+    for _ in range(4):
+        dota_dir = os.path.dirname(dota_dir)
+    return dota_dir
+
+
+def current_build_id(dota_dir):
+    """buildid текущей сборки игры из манифеста Steam.
+
+    Игра обновляется, когда Steam меняет сборку; номер нужен, чтобы понять,
+    что перевод пора накладывать заново.
+    """
+    path = os.path.join(steam_dir_of(dota_dir), 'appmanifest_570.acf')
+
+    try:
+        with open(path, encoding='utf-8', errors='replace') as f:
+            text = f.read()
+    except OSError:
+        return None
+    m = re.search(r'"buildid"\s+"(\d+)"', text)
+    return m.group(1) if m else None
+
+
+# ------------------------------------------------- автовосстановление
+
+def steam_is_downloading(dota_dir):
+    """Steam сейчас качает обновление - файлы игры в промежуточном состоянии.
+
+    Пока идёт загрузка, файлы читаются и пишутся одновременно, и наложение
+    перевода может записать свой файл поверх ещё не дописанного.
+    """
+    steam_dir = steam_dir_of(dota_dir)
+    return os.path.isdir(os.path.join(steam_dir, 'downloading', '570'))
+
+
+def addon_files_intact(dota_dir):
+    """На месте ли наши версии файлов аддона.
+
+    Эти файлы Valve отдаёт обычными файлами на диске, и Steam переписывает их
+    при каждом обновлении - их надо возвращать.
+    """
+    manifest = read_manifest()
+    for key, path in (('addon', addon_file(dota_dir)),
+                      ('panorama', addon_panorama_file(dota_dir))):
+        info = manifest.get(key)
+        if not info or not info.get('patched_sha256'):
+            continue
+        if not os.path.exists(path):
+            return False
+        if sha256_file(path) != info['patched_sha256']:
+            return False
+    return True
+
+
+def patch_is_intact(dota_dir):
+    """На месте ли наш перевод в архивах.
+
+    Steam при обновлении возвращает дерево к своему виду, и перевод пропадает
+    из игры, хотя номер сборки может остаться прежним. Поэтому проверяем не
+    только сборку, но и сами записи дерева: русский набор должен указывать на
+    наш слот.
+    """
+    manifest = read_manifest()
+    sets = manifest.get('sets')
+    if not sets:
+        return False
+    try:
+        vpk = Vpk(dota_dir)
+        loc = parse_localization_dir(vpk)
+    except (OSError, ValueError):
+        return False
+    for set_name, info in sets.items():
+        now = loc.get(set_name, {}).get('russian')
+        donor = info['donor_entry']
+        if not now or (now['folder'], now['off']) != (donor[2], donor[3]):
+            return False
+    return True
+
+
+def auto_restore(dota_dir):
+    """Вернуть перевод, если игра обновилась или Steam переписал файлы.
+
+    Возвращает True, если перевод пришлось накладывать заново.
+    """
+    manifest = read_manifest()
+    if not manifest.get('sets'):
+        say('Перевод не установлен - нечего восстанавливать.')
+        return False
+    build = current_build_id(dota_dir)
+    if manifest.get('buildid') == build and addon_files_intact(dota_dir) \
+            and patch_is_intact(dota_dir):
+        return False
+    if game_is_running():
+        say('Игра запущена - вернусь к переводу после её закрытия.')
+        return False
+    if steam_is_downloading(dota_dir):
+        say('Steam качает обновление - вернусь к переводу после загрузки.')
+        return False
+    say('Перевод слетел (сборка %s) - накладываю его заново.' % build)
+    install(dota_dir, check_only=False)
+    return True
+
+
+def engine_python():
+    """python рядом с этим скриптом - и в пакете, и в исходниках.
+
+    Берём pythonw.exe: он работает без окна консоли, и фоновая задача не
+    мигает чёрным окном у игрока.
+    """
+    for name in ('pythonw.exe', 'python.exe'):
+        candidates = [
+            os.path.join(os.path.dirname(APP_DIR), 'python', name),
+            os.path.join(os.path.dirname(APP_DIR), '_build', 'dota2-ru-midway',
+                         'python', name),
+        ]
+        for path in candidates:
+            if os.path.isfile(path):
+                return path
+    return None
+
+
+def install_engine(dota_dir):
+    """Скопировать движок в %LOCALAPPDATA%.
+
+    Нужен, чтобы автовосстановление работало, даже если пользователь удалит
+    распакованный пакет: задача ссылается на копию, а не на исходник.
+    """
+    python_exe = engine_python()
+    if not python_exe:
+        say('Не найден встроенный python - автовосстановление не настроено.')
+        return None
+    src_python = os.path.dirname(python_exe)
+    os.makedirs(os.path.join(ENGINE_DIR, 'app'), exist_ok=True)
+    for name in ('install_ru.py', 'translations.json', 'english.json'):
+        src = os.path.join(APP_DIR, name)
+        if os.path.isfile(src):
+            shutil.copy2(src, os.path.join(ENGINE_DIR, 'app', name))
+    dst_python = os.path.join(ENGINE_DIR, 'python')
+    if not os.path.isdir(dst_python):
+        shutil.copytree(src_python, dst_python)
+    return os.path.join(dst_python, os.path.basename(python_exe))
+
+
+def write_restore_script(python_exe, dota_dir):
+    """cmd-скрипт для ручного запуска проверки."""
+    path = os.path.join(ENGINE_DIR, 'restore.cmd')
+    with open(path, 'w', encoding='ascii', errors='replace') as f:
+        f.write('@echo off\r\n'
+                '"%s" "%s" --auto --quiet --path "%s"\r\n'
+                % (python_exe, os.path.join(ENGINE_DIR, 'app', 'install_ru.py'), dota_dir))
+    return path
+
+
+def install_task(dota_dir):
+    """Задатьча Windows: сама возвращает перевод после обновлений игры.
+
+    Запускается pythonw.exe напрямую, без окна консоли: игрок не должен
+    видеть мигающих окон.
+    """
+    python_exe = install_engine(dota_dir)
+    if not python_exe:
+        return False
+    write_restore_script(python_exe, dota_dir)
+    action = '"%s" "%s" --auto --quiet --path "%s"' % (
+        python_exe, os.path.join(ENGINE_DIR, 'app', 'install_ru.py'), dota_dir)
+    ok = True
+    for name, extra in ((TASK_NAME, ['/SC', 'MINUTE', '/MO', '2']),
+                        (TASK_NAME + ' (вход)', ['/SC', 'ONLOGON'])):
+        args = ['schtasks', '/Create', '/TN', name, '/TR', action, '/F'] + extra
+        try:
+            out = subprocess.run(args, capture_output=True, text=True, timeout=60)
+        except Exception as exc:
+            say('не удалось создать задачу %s: %s' % (name, exc))
+            ok = False
+            continue
+        if out.returncode != 0:
+            say('не удалось создать задачу %s: %s'
+                % (name, (out.stderr or out.stdout).strip()))
+            ok = False
+        else:
+            say('задача создана: %s' % name)
+    return ok
+
+
+def remove_task():
+    ok = True
+    for name in (TASK_NAME, TASK_NAME + ' (вход)'):
+        try:
+            out = subprocess.run(['schtasks', '/Delete', '/TN', name, '/F'],
+                                 capture_output=True, text=True, timeout=60)
+        except Exception as exc:
+            say('не удалось удалить задачу %s: %s' % (name, exc))
+            ok = False
+            continue
+        if out.returncode != 0:
+            say('задачи %s нет' % name)
+        else:
+            say('задача удалена: %s' % name)
+    return ok
+
+
+def collect_times(dota_dir, paths, manifest):
+    """Базовое время файлов - то, которое Steam записал при установке.
+
+    Steam при запуске игры сверяет время файлов со своим и перекачивает
+    изменившиеся. Если после правки вернуть прежнее время, Steam не заметит
+    изменения и не вернёт файл Valve поверх нашего.
+
+    Если файл перекачивали (время отличается от нашего базового), значит
+    время новое - берём его за базу.
+    """
+    stored = (manifest or {}).get('times') or {}
+    out = {}
+    for path in paths:
+        key = os.path.relpath(path, os.path.dirname(dota_dir))
+        try:
+            now = os.path.getmtime(path)
+        except OSError:
+            continue
+        base = stored.get(key)
+        if base is None or abs(base - now) > 1:
+            base = now
+        out[key] = base
+    return out
+
+
+def apply_times(dota_dir, times):
+    for key, stamp in times.items():
+        try:
+            os.utime(os.path.join(os.path.dirname(dota_dir), key), (stamp, stamp))
+        except OSError:
+            pass
+
+
 def main():
-    sys.stdout.reconfigure(encoding='utf-8', errors='replace')
+    if sys.stdout is not None:
+        sys.stdout.reconfigure(encoding='utf-8', errors='replace')
     args = sys.argv[1:]
+    global QUIET
+    QUIET = '--quiet' in args
     say('Русская локализация ивента Dota 2 «Балаган безумия»')
     say('-' * 52)
 
@@ -1195,7 +1570,19 @@ def main():
         sys.exit(1)
 
     if '--uninstall' in args:
+        remove_task()
         uninstall(dota_dir)
+        write_log()
+        return
+    if '--untask' in args:
+        remove_task()
+        write_log()
+        return
+    if '--auto' in args:
+        try:
+            auto_restore(dota_dir)
+        except PermissionError:
+            fail('нет доступа к файлам игры - закройте Dota 2 и Steam, затем повторите')
         write_log()
         return
     if '--check' not in args and game_is_running():
@@ -1205,6 +1592,9 @@ def main():
 
     try:
         install(dota_dir, check_only='--check' in args)
+        if '--task' in args:
+            say()
+            install_task(dota_dir)
     except PermissionError:
         fail('нет доступа к файлам игры - закройте Dota 2 и Steam, затем повторите')
     write_log()
