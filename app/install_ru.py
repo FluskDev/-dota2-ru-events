@@ -77,6 +77,10 @@ def fail(text):
 
 def write_log():
     try:
+        if os.path.isfile(LOG_PATH) and os.path.getsize(LOG_PATH) > 1024 * 1024:
+            # фоновая задача пишет в лог каждые две минуты - без обрезки он
+            # вырос бы до мегабайтов за год
+            os.replace(LOG_PATH, LOG_PATH + '.1')
         with open(LOG_PATH, 'a', encoding='utf-8') as f:
             f.write('\n=== %s ===\n' % time.strftime('%Y-%m-%d %H:%M:%S'))
             f.write('\n'.join(LOG) + '\n')
